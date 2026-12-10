@@ -1,0 +1,19 @@
+# Raw M5 dataset (exceeds GitHub 100 MB file limit; download from Kaggle M5 Forecasting)
+m5-forecasting-accuracy/
+m5-forecasting-accuracy.zip
+data/raw/
+
+# Python cache & environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Jupyter & IDE
+.ipynb_checkpoints/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
