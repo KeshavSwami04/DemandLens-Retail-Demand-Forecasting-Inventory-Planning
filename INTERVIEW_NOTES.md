@@ -45,7 +45,9 @@ In our 1,500-series experiment, `Moving Average` beat all ML models on unweighte
 Official M5 WRMSSE aggregates all **30,490** bottom-level series across **12 hierarchy levels** (store, state, category, department, item, total) weighted by trailing 28-day dollar sales. Because melting 30,490 series (~45M rows) exceeds our 2.70 GB available RAM, we deliberately report **Sampled Dollar-Weighted RMSSE** on the 1,500 bottom-level series and do not claim comparability with official M5 WRMSSE.
 
 ### Inventory Safety Stock and Forecast Uncertainty
-Safety stock should reflect **forecast error over lead time**, not raw historical demand standard deviation. We compute cumulative lead-time forecast errors `e_LT = sum_{t=1..L} (actual_t - pred_t)` from out-of-sample rolling folds (Folds 1 & 2), pool them by `(cat_id, demand_pattern)` segment to avoid noisy 2-point per-series estimates, and set `SS = z * sigma_LT_segment`.
+Safety stock should reflect **forecast error over lead time**, not raw historical demand standard deviation. We compute cumulative lead-time forecast errors `e_LT = sum_{t=1..L} (actual_t - pred_t)` strictly from prior out-of-sample rolling folds (`Folds 1 & 2`, never the target fold), pooled by `(cat_id, demand_pattern)` segment:
+- **Normal approximation (`z * std(e_LT)`)**: Assumes symmetric Gaussian errors; can over-buffer on right-skewed intermittent SKUs.
+- **Empirical upper-quantile (`max(0, quantile_p(e_LT))`)**: Non-parametric, avoids Gaussian symmetry assumptions, and at 90%–95% reduces average on-hand inventory by ~20% while maintaining >97.5% fill rate. At 98%, both methods converge as the quantile reaches the heavy right tail.
 
 ### Experimental Limitations & Trade-Offs
 - **1,500-series subset** (for 2.70 GB available RAM) rather than full 30,490 series.

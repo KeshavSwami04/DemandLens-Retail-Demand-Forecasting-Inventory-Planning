@@ -2,7 +2,9 @@
 
 import math
 import unittest
+# pyrefly: ignore[missing-import]
 import lightgbm as lgb
+# pyrefly: ignore[missing-import]
 import numpy as np
 import pandas as pd
 
@@ -25,10 +27,12 @@ from src.forecasting import (
 )
 from src.inventory import (
     InventoryConfig,
-    estimate_oos_lead_time_error_std,
+    estimate_oos_lead_time_error_stats,
     generate_inventory_recommendations,
+    run_inventory_policy_comparison,
     simulate_periodic_review_inventory,
 )
+from src.preprocessing import select_representative_series
 
 
 def _make_synthetic_panel(n_series: int = 4, n_days: int = 80) -> pd.DataFrame:
@@ -175,6 +179,139 @@ class TestDemandLens(unittest.TestCase):
         self.assertEqual(sim_sum.iloc[0]["Segment"], "Overall")
         self.assertGreaterEqual(sim_ps.iloc[0]["fill_rate"], 0.0)
         self.assertLessEqual(sim_ps.iloc[0]["fill_rate"], 1.0)
+
+    def test_sampling_reproducibility_and_stratification(self) -> None:
+        # Synthetic wide sales for 3 categories x 2 stores x 6 items = 36 eligible series
+        n_days = 40
+        day_cols = [f"d_{i}" for i in range(1, n_days + 1)]
+        rows = []
+        price_rows = []
+        rng = np.random.default_rng(123)
+        for cat in ("FOODS", "HOBBIES", "HOUSEHOLD"):
+            for store in ("CA_1", "TX_1"):
+                for k in range(6):
+                    sid = f"{cat}_{k}_{store}_validation"
+                    item_id = f"{cat}_{k}"
+                    sales_vals = rng.integers(0, 5 + k * 2, size=n_days)
+                    sales_vals[:20] = np.maximum(sales_vals[:20], 1)  # ensure >= 14 non-zero days
+                    rows.append(
+                        {
+                            "id": sid,
+                            "item_id": item_id,
+                            "dept_id": f"{cat}_1",
+                            "cat_id": cat,
+                            "store_id": store,
+                            "state_id": store[:2],
+                            **dict(zip(day_cols, sales_vals)),
+                        }
+                    )
+                    price_rows.append(
+                        {"store_id": store, "item_id": item_id, "wm_yr_wk": 11601, "sell_price": 3.0}
+                    )
+        sales_df = pd.DataFrame(rows)
+        cal_df = pd.DataFrame({"d_num": list(range(1, n_days + 1)), "wm_yr_wk": [11601] * n_days})
+        prices_df = pd.DataFrame(price_rows)
+
+        s1 = select_representative_series(sales_df, cal_df, prices_df, n_series=18, seed=42, origin_day=n_days)
+        s2 = select_representative_series(sales_df, cal_df, prices_df, n_series=18, seed=42, origin_day=n_days)
+        self.assertListEqual(s1["id"].tolist(), s2["id"].tolist())
+        self.assertEqual(set(s1["cat_id"]), {"FOODS", "HOBBIES", "HOUSEHOLD"})
+        self.assertEqual(set(s1["store_id"]), {"CA_1", "TX_1"})
+        self.assertEqual(set(s1["demand_level"]), {"Low", "Medium", "High"})
+
+    def test_weighted_rmsse_edge_cases(self) -> None:
+        train_df = pd.DataFrame(
+            {
+                "id": ["A", "A", "A", "B", "B", "B"],
+                "d_num": [1, 2, 3, 1, 2, 3],
+                "sales": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "sell_price": [2.0] * 6,
+            }
+        )
+        denoms = compute_series_rmsse_denominators(train_df)
+        weights = compute_pre_origin_dollar_weights(train_df, train_end_day=3, lookback_days=3)
+        self.assertTrue(weights.isna().all())
+        m = compute_metrics(
+            y_true=np.array([0.0, 0.0]),
+            y_pred=np.array([1.0, 1.0]),
+            series_ids=np.array(["A", "B"]),
+            rmsse_denoms=denoms,
+            dollar_weights=weights,
+        )
+        self.assertTrue(np.isnan(m["RMSSE"]))
+        self.assertTrue(np.isnan(m["Sampled_Dollar_Weighted_RMSSE"]))
+        self.assertEqual(m["n_valid_rmsse_series"], 0)
+
+    def test_empirical_safety_stock_quantiles_and_no_target_fold_leakage(self) -> None:
+        # Fold 1 has negative errors (over-forecasting) -> safety stock must clamp to 0.0
+        cal_neg = pd.DataFrame(
+            {
+                "fold": [1] * 14,
+                "id": ["S1"] * 7 + ["S2"] * 7,
+                "item_id": ["S1"] * 7 + ["S2"] * 7,
+                "cat_id": ["FOODS"] * 14,
+                "store_id": ["CA_1"] * 14,
+                "demand_level": ["Low"] * 14,
+                "demand_pattern": ["Smooth"] * 14,
+                "d_num": list(range(1, 8)) * 2,
+                "sales": [1.0] * 14,
+                "pred_lgbm_tweedie": [3.0] * 14,
+            }
+        )
+        target_f2 = cal_neg.copy()
+        target_f2["fold"] = 2
+        target_f2["d_num"] = target_f2["d_num"] + 7
+        both = pd.concat([cal_neg, target_f2], ignore_index=True)
+
+        cfg_emp = InventoryConfig(lead_time_days=7, review_period_days=7, service_level=0.95, safety_stock_method="empirical")
+        inv_emp = generate_inventory_recommendations(both, "pred_lgbm_tweedie", target_fold=2, config=cfg_emp)
+        self.assertTrue((inv_emp["safety_stock"] == 0.0).all())
+
+        # Must raise if no prior folds (< target_fold) exist
+        with self.assertRaises(ValueError):
+            generate_inventory_recommendations(cal_neg, "pred_lgbm_tweedie", target_fold=1, config=cfg_emp)
+
+    def test_replenishment_arrival_timing_and_simulation_edge_cases(self) -> None:
+        # Verify order placed on day 0 arrives on day L=3 (not day 2), preventing stockout on day 3
+        inv_df = pd.DataFrame(
+            [
+                {
+                    "id": "S_TIME",
+                    "cat_id": "FOODS",
+                    "demand_pattern": "Smooth",
+                    "demand_level": "Medium",
+                    "reorder_point": 0.0,       # initial on_hand = 0
+                    "order_up_to_level": 10.0,  # day 0 orders 10, arrives on day 3
+                },
+                {
+                    "id": "S_ZERO",
+                    "cat_id": "HOBBIES",
+                    "demand_pattern": "Intermittent",
+                    "demand_level": "Low",
+                    "reorder_point": 0.0,
+                    "order_up_to_level": 0.0,
+                },
+            ]
+        )
+        # Days 0..4: S_TIME demands [0, 0, 2, 5, 0] -> day 2 stocks out (2 unmet), day 3 receives 10 & fulfills 5
+        val_df = pd.DataFrame(
+            {
+                "fold": [3] * 10,
+                "id": ["S_TIME"] * 5 + ["S_ZERO"] * 5,
+                "d_num": [1, 2, 3, 4, 5] * 2,
+                "sales": [0.0, 0.0, 2.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            }
+        )
+        cfg = InventoryConfig(lead_time_days=3, review_period_days=7, service_level=0.95)
+        sim_ps, _ = simulate_periodic_review_inventory(val_df, inv_df, target_fold=3, config=cfg)
+        s_time = sim_ps[sim_ps["id"] == "S_TIME"].iloc[0]
+        s_zero = sim_ps[sim_ps["id"] == "S_ZERO"].iloc[0]
+
+        self.assertAlmostEqual(s_time["unmet_demand_units"], 2.0, places=5)
+        self.assertEqual(s_time["stockout_days"], 1)
+        self.assertAlmostEqual(s_time["total_replenishment_qty"], 10.0, places=5)
+        self.assertAlmostEqual(s_zero["fill_rate"], 1.0, places=5)
+        self.assertAlmostEqual(s_zero["stockout_rate"], 0.0, places=5)
 
 
 if __name__ == "__main__":

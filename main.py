@@ -12,6 +12,7 @@ from src.forecasting import MODEL_PRED_COLS, run_rolling_origin_backtest
 from src.inventory import (
     InventoryConfig,
     generate_inventory_recommendations,
+    run_inventory_policy_comparison,
     simulate_periodic_review_inventory,
 )
 from src.preprocessing import run_preprocessing
@@ -67,7 +68,9 @@ def main() -> None:
     val_preds_df.to_csv(results_dir / "forecasts.csv", index=False)
 
     print("\n[4/5] Calibrating out-of-sample inventory policy & running Fold 3 simulation...")
-    inv_config = InventoryConfig(lead_time_days=7, review_period_days=7, service_level=0.95)
+    inv_config = InventoryConfig(
+        lead_time_days=7, review_period_days=7, service_level=0.95, safety_stock_method="empirical"
+    )
     inv_df = generate_inventory_recommendations(
         val_preds_df=val_preds_df,
         forecast_col="pred_lgbm_tweedie",
@@ -80,9 +83,11 @@ def main() -> None:
         target_fold=3,
         config=inv_config,
     )
+    policy_comp_df = run_inventory_policy_comparison(val_preds_df, target_fold=3)
     inv_df.to_csv(results_dir / "inventory_recommendations.csv", index=False)
     sim_per_series.to_csv(results_dir / "inventory_simulation_per_series.csv", index=False)
     sim_summary.to_csv(results_dir / "inventory_simulation_summary.csv", index=False)
+    policy_comp_df.to_csv(results_dir / "inventory_policy_comparison.csv", index=False)
 
     print("\n[5/5] Generating plots...")
     generate_all_plots(val_preds_df, eval_tables, sim_per_series, figures_dir)

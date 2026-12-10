@@ -110,6 +110,7 @@ For every fold:
 - **WAPE**: `sum(|y - y_hat|) / sum(|y|)`. Volume-weighted, scale-free, and safe for zero observations.
 - **RMSE**: `sqrt(mean((y - y_hat)^2))`. Penalizes large errors quadratically.
 - **Active-Period RMSSE**: For each series, leading zeros before the first non-zero sale in the training fold are excluded, and validation MSE is scaled by the training-period mean squared first differences. Series with undefined/zero denominators are explicitly excluded (`NaN`) rather than replaced with arbitrary constants.
+- **Combined 3-Fold Aggregation**: `WAPE` and `RMSE` in `results/metrics_combined.csv` are computed over the pooled validation observations across all 3 folds (`1,500 × 3 × 28 = 126,000` rows), while `RMSSE` and `Sampled_Dollar_Weighted_RMSSE` are the unweighted mean of the 3 fold-level values.
 - **Sampled Product-Store Dollar-Weighted RMSSE**: Weights each series' RMSSE by its dollar sales (`sales * sell_price`) over the 28 days preceding each fold's origin. Because this experiment evaluates 1,500 bottom-level series rather than all 30,490 series across all 12 M5 hierarchy levels, this is reported explicitly as **Sampled Dollar-Weighted RMSSE** and **not** official M5 WRMSSE.
 
 ---
@@ -144,22 +145,32 @@ For every fold:
 
 ## 9. Inventory Policy and Simulation (`src/inventory.py`)
 
-Using `LightGBM (Tweedie)` predictions, `src/inventory.py` calibrates safety stock from **out-of-sample lead-time cumulative forecast errors** (`e_LT = sum_{t=1..L} (actual_t - pred_t)`) in Folds 1 and 2, pooled by `(cat_id, demand_pattern)` segment:
+`src/inventory.py` calibrates safety stock strictly from **out-of-sample lead-time cumulative forecast errors** (`e_LT = sum_{t=1..L} (actual_t - pred_t)`) in prior folds (`Folds 1–2`), pooled by `(cat_id, demand_pattern)` segment (never using target-fold actuals):
+- **Normal Approximation (`normal`)**: `Safety Stock = max(0, z * std(e_LT))`. Assumes symmetric, normally distributed lead-time forecast errors; can over-buffer on right-skewed intermittent SKUs when rare spikes inflate `std(e_LT)`.
+- **Empirical Upper-Quantile (`empirical`, default)**: `Safety Stock = max(0, quantile_{service_level}(e_LT))`, clamped at `>= 0.0`. Non-parametric and robust to zero-inflation/skewness, though sensitive to tail sample size at extreme quantiles (`98%`).
 - `Expected Lead-Time Demand` = sum of daily forecasts over the first `L = 7` days.
-- `Safety Stock = z * sigma_LT_segment` (`service_level = 0.95`, `z = 1.6449`).
 - `Reorder Point = Expected Lead-Time Demand + Safety Stock`.
 - `Order-Up-To Target = sum of daily forecasts over the first (L + R = 14) days + Safety Stock`.
 
-### Fold 3 Periodic-Review Simulation (`d_1886`–`d_1913`)
-Assumptions: initial on-hand = `ceil(Reorder Point)`, review period `R = 7` days, lead time `L = 7` days, lost-sales treatment for unmet demand.
+### Fold 3 Periodic-Review Policy Comparison (`results/inventory_policy_comparison.csv`)
+Assumptions: `L = 7`, `R = 7`, initial on-hand = `ceil(Reorder Point)`, lost-sales treatment for unmet demand. These are **simulated** historical-demand results, not measured real-world savings.
 
-| Segment | Series | Stockout Rate | Avg On-Hand | Unmet Demand (Units) | Replenished (Units) | Mean Fill Rate |
-|---|---:|---:|---:|---:|---:|---:|
-| Overall | 1,500 | 0.79% | 14.94 | 1,705 | 50,175 | 98.82% |
-| Intermittent | 1,087 | 0.78% | 9.26 | 720 | 16,926 | 98.71% |
-| Smooth | 413 | 0.81% | 29.89 | 985 | 33,249 | 99.10% |
+| Forecast Model | Safety Method | Service Level | Mean SS | Stockout Rate | Mean Fill Rate | Unmet Demand | Avg On-Hand |
+|---|---|---:|---:|---:|---:|---:|---:|
+| LightGBM (L2) | normal | 0.90 | 6.81 | 1.26% | 98.00% | 1,962 | 12.80 |
+| LightGBM (L2) | normal | 0.95 | 8.73 | 0.91% | 98.62% | 1,561 | 14.62 |
+| LightGBM (L2) | normal | 0.98 | 10.91 | 0.67% | 99.02% | 1,249 | 16.76 |
+| LightGBM (L2) | empirical | 0.90 | 3.68 | 2.44% | 95.81% | 3,143 | 9.86 |
+| LightGBM (L2) | empirical | 0.95 | 5.84 | 1.51% | 97.53% | 2,239 | 11.83 |
+| LightGBM (L2) | empirical | 0.98 | 10.61 | 0.75% | 98.81% | 1,282 | 16.47 |
+| LightGBM (Tweedie) | normal | 0.90 | 6.99 | 1.13% | 98.22% | 2,092 | 13.02 |
+| LightGBM (Tweedie) | normal | 0.95 | 8.97 | 0.79% | 98.82% | 1,705 | 14.94 |
+| LightGBM (Tweedie) | normal | 0.98 | 11.20 | 0.58% | 99.17% | 1,413 | 17.10 |
+| LightGBM (Tweedie) | empirical | 0.90 | 3.74 | 2.21% | 96.29% | 3,214 | 9.96 |
+| LightGBM (Tweedie) | empirical | 0.95 | 5.55 | 1.50% | 97.61% | 2,478 | 11.64 |
+| LightGBM (Tweedie) | empirical | 0.98 | 10.41 | 0.72% | 98.90% | 1,530 | 16.34 |
 
-*Disclaimer*: This is a historical-demand simulation under explicit assumptions, not a measured Walmart inventory optimization result.
+**Key policy trade-off**: At `90%` and `95%`, the empirical quantile achieves high fill rates (`95.8%–97.6%`) with ~20% lower average on-hand inventory than the normal approximation, because retail forecast errors are right-skewed rather than Gaussian. At `98%`, both methods converge as the empirical quantile captures heavy right-tail spikes. Between models, `LightGBM (Tweedie)` yields slightly higher fill rates and lower stockout rates, while `LightGBM (L2)` yields fewer total unmet units on high-volume SKUs.
 
 ![Inventory Simulation Results](figures/06_inventory_simulation_results.png)
 

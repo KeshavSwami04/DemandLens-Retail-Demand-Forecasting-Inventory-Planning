@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from statistics import NormalDist
-from typing import Dict, List, Tuple
+from typing import Dict, List, Sequence, Tuple
 # pyrefly: ignore[missing-import]
 import numpy as np
 import pandas as pd
@@ -15,18 +15,24 @@ class InventoryConfig:
     lead_time_days: int = 7
     review_period_days: int = 7
     service_level: float = 0.95
+    safety_stock_method: str = "empirical"  # "empirical" or "normal"
 
 
-def estimate_oos_lead_time_error_std(
+def estimate_oos_lead_time_error_stats(
     calibration_df: pd.DataFrame,
     forecast_col: str,
     lead_time_days: int = 7,
+    service_level: float = 0.95,
     min_segment_obs: int = 5,
-) -> Tuple[pd.DataFrame, float]:
-    """Estimate lead-time cumulative forecast error std from out-of-sample rolling folds.
+) -> Tuple[pd.DataFrame, float, float]:
+    """Estimate lead-time cumulative forecast error stats from out-of-sample rolling folds.
 
     Computes e_LT = sum_{t=1..L} (actual_t - pred_t) per series and fold, then pools
-    within (cat_id, demand_pattern) segments (with fallback to overall pooled std).
+    within (cat_id, demand_pattern) segments (with fallback to overall pooled stats).
+    Returns:
+        seg_stats: DataFrame with lt_error_std and lt_error_quantile per segment.
+        pooled_std: Overall pooled std of e_LT.
+        pooled_quantile: Overall pooled empirical quantile of e_LT at `service_level`.
     """
     ordered = calibration_df.sort_values(["fold", "id", "d_num"])
     lt_rows: List[dict] = []
@@ -45,10 +51,15 @@ def estimate_oos_lead_time_error_std(
 
     err_df = pd.DataFrame(lt_rows)
     pooled_std = float(err_df["lt_error"].std(ddof=1)) if len(err_df) > 1 else 0.0
+    pooled_quantile = float(np.quantile(err_df["lt_error"], service_level)) if len(err_df) > 0 else 0.0
 
     seg_stats = (
         err_df.groupby(["cat_id", "demand_pattern"], observed=True)["lt_error"]
-        .agg(n_obs="count", lt_error_std="std")
+        .agg(
+            n_obs="count",
+            lt_error_std="std",
+            lt_error_quantile=lambda s: float(np.quantile(s, service_level)),
+        )
         .reset_index()
     )
     seg_stats["lt_error_std"] = np.where(
@@ -56,7 +67,12 @@ def estimate_oos_lead_time_error_std(
         seg_stats["lt_error_std"],
         pooled_std,
     )
-    return seg_stats, pooled_std
+    seg_stats["lt_error_quantile"] = np.where(
+        (seg_stats["n_obs"] >= min_segment_obs) & seg_stats["lt_error_quantile"].notna(),
+        seg_stats["lt_error_quantile"],
+        pooled_quantile,
+    )
+    return seg_stats, pooled_std, pooled_quantile
 
 
 def generate_inventory_recommendations(
@@ -65,22 +81,32 @@ def generate_inventory_recommendations(
     target_fold: int = 3,
     config: InventoryConfig = InventoryConfig(),
 ) -> pd.DataFrame:
-    """Build replenishment recommendations calibrated from prior out-of-sample folds.
+    """Build replenishment recommendations calibrated strictly from prior out-of-sample folds.
 
-    - Safety stock uses pooled segment-level out-of-sample lead-time cumulative forecast
-      error standard deviation from folds < target_fold (if no prior folds exist, uses
-      target_fold in-sample-horizon error fallback only for standalone unit tests).
+    - Requires at least one calibration fold (< target_fold); target-fold actuals are never
+      used to calibrate safety stock.
+    - Supports two safety_stock_method options:
+      1. "empirical": max(0.0, quantile_{service_level}(e_LT)) per (cat_id, demand_pattern).
+      2. "normal": max(0.0, z_{service_level} * std(e_LT)) per (cat_id, demand_pattern).
     - Expected lead-time demand sums daily forecasts for the first `lead_time_days` (L).
     - Order-up-to target sums daily forecasts for the first (L + R) days plus safety stock.
     - Recommended order quantity assumes zero starting on-hand and zero open POs.
     """
-    z_score = float(NormalDist().inv_cdf(config.service_level))
+    if config.safety_stock_method not in ("empirical", "normal"):
+        raise ValueError(f"Unsupported safety_stock_method: {config.safety_stock_method}")
+
     cal_df = val_preds_df[val_preds_df["fold"] < target_fold]
     if cal_df.empty:
-        cal_df = val_preds_df[val_preds_df["fold"] == target_fold]
+        raise ValueError(
+            f"Calibration requires at least one out-of-sample fold < target_fold ({target_fold})."
+        )
 
-    seg_err_df, pooled_std = estimate_oos_lead_time_error_std(
-        cal_df, forecast_col=forecast_col, lead_time_days=config.lead_time_days
+    z_score = float(NormalDist().inv_cdf(config.service_level))
+    seg_err_df, pooled_std, pooled_quantile = estimate_oos_lead_time_error_stats(
+        cal_df,
+        forecast_col=forecast_col,
+        lead_time_days=config.lead_time_days,
+        service_level=config.service_level,
     )
 
     target_df = val_preds_df[val_preds_df["fold"] == target_fold].sort_values(["id", "d_num"]).copy()
@@ -115,16 +141,26 @@ def generate_inventory_recommendations(
     inv = (
         fc_summary.merge(lt_demand, on="id", how="left")
         .merge(prot_demand, on="id", how="left")
-        .merge(seg_err_df[["cat_id", "demand_pattern", "lt_error_std"]], on=["cat_id", "demand_pattern"], how="left")
+        .merge(
+            seg_err_df[["cat_id", "demand_pattern", "lt_error_std", "lt_error_quantile"]],
+            on=["cat_id", "demand_pattern"],
+            how="left",
+        )
     )
     inv["lt_error_std"] = inv["lt_error_std"].fillna(pooled_std)
+    inv["lt_error_quantile"] = inv["lt_error_quantile"].fillna(pooled_quantile)
 
     inv["lead_time_days"] = config.lead_time_days
     inv["review_period_days"] = config.review_period_days
     inv["service_level"] = config.service_level
+    inv["safety_stock_method"] = config.safety_stock_method
     inv["z_score"] = round(z_score, 4)
 
-    inv["safety_stock"] = z_score * inv["lt_error_std"]
+    if config.safety_stock_method == "empirical":
+        inv["safety_stock"] = np.maximum(0.0, inv["lt_error_quantile"])
+    else:
+        inv["safety_stock"] = np.maximum(0.0, z_score * inv["lt_error_std"])
+
     inv["reorder_point"] = inv["expected_lead_time_demand"] + inv["safety_stock"]
 
     protection_horizon_demand = np.where(
@@ -137,9 +173,9 @@ def generate_inventory_recommendations(
 
     cols = [
         "id", "item_id", "cat_id", "store_id", "demand_level", "demand_pattern",
-        "forecast_28d_total", "forecast_mean_daily", "lt_error_std",
-        "lead_time_days", "review_period_days", "service_level", "z_score",
-        "expected_lead_time_demand", "safety_stock", "reorder_point",
+        "forecast_28d_total", "forecast_mean_daily", "lt_error_std", "lt_error_quantile",
+        "lead_time_days", "review_period_days", "service_level", "safety_stock_method",
+        "z_score", "expected_lead_time_demand", "safety_stock", "reorder_point",
         "order_up_to_level", "recommended_order_qty",
     ]
     return inv[cols].sort_values(["cat_id", "store_id", "id"]).reset_index(drop=True)
@@ -156,8 +192,7 @@ def simulate_periodic_review_inventory(
     Assumptions:
     - Initial on-hand inventory at day 0 equals ceil(reorder_point).
     - Every `review_period_days` (day 0, R, 2R, ...), if inventory_position < order_up_to_level,
-      an order of ceil(order_up_to_level - inventory_position) is placed and arrives after
-      `lead_time_days`.
+      an order of ceil(order_up_to_level - inventory_position) is placed and arrives at day + L.
     - Unmet daily demand is treated as lost sales (on-hand floored at 0).
     """
     target_df = val_preds_df[val_preds_df["fold"] == target_fold].sort_values(["id", "d_num"]).copy()
@@ -256,3 +291,55 @@ def simulate_periodic_review_inventory(
     )
     sim_summary = pd.concat([overall_summary, by_pattern], ignore_index=True)
     return sim_per_series, sim_summary
+
+
+def run_inventory_policy_comparison(
+    val_preds_df: pd.DataFrame,
+    forecast_models: Sequence[Tuple[str, str]] = (
+        ("LightGBM (L2)", "pred_lgbm_l2"),
+        ("LightGBM (Tweedie)", "pred_lgbm_tweedie"),
+    ),
+    safety_methods: Sequence[str] = ("normal", "empirical"),
+    service_levels: Sequence[float] = (0.90, 0.95, 0.98),
+    target_fold: int = 3,
+    lead_time_days: int = 7,
+    review_period_days: int = 7,
+) -> pd.DataFrame:
+    """Compare simulated inventory outcomes across models, safety-stock methods, and service levels."""
+    rows: List[dict] = []
+    for model_label, col in forecast_models:
+        for method in safety_methods:
+            for sl in service_levels:
+                cfg = InventoryConfig(
+                    lead_time_days=lead_time_days,
+                    review_period_days=review_period_days,
+                    service_level=sl,
+                    safety_stock_method=method,
+                )
+                inv_df = generate_inventory_recommendations(
+                    val_preds_df=val_preds_df,
+                    forecast_col=col,
+                    target_fold=target_fold,
+                    config=cfg,
+                )
+                _, sim_sum = simulate_periodic_review_inventory(
+                    val_preds_df=val_preds_df,
+                    inv_df=inv_df,
+                    target_fold=target_fold,
+                    config=cfg,
+                )
+                overall = sim_sum[sim_sum["Segment"] == "Overall"].iloc[0]
+                rows.append(
+                    {
+                        "Forecast_Model": model_label,
+                        "Safety_Stock_Method": method,
+                        "Service_Level": sl,
+                        "Mean_Safety_Stock": float(inv_df["safety_stock"].mean()),
+                        "Stockout_Rate": float(overall["stockout_rate"]),
+                        "Mean_Fill_Rate": float(overall["mean_fill_rate"]),
+                        "Total_Unmet_Demand": float(overall["total_unmet_demand_units"]),
+                        "Avg_On_Hand_Inventory": float(overall["avg_on_hand_inventory"]),
+                        "Total_Replenishment_Qty": float(overall["total_replenishment_qty"]),
+                    }
+                )
+    return pd.DataFrame(rows)
