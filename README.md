@@ -134,19 +134,19 @@ To respect cross-store item dependence and repeated-fold correlation, pairwise c
 - `LightGBM (Tweedie)` vs. `LightGBM (L2)` (RMSSE): mean difference `-0.0075` (`95% CI [-0.0124, -0.0028]`, $d_z = -0.093$, Holm $p = 1.14 \times 10^{-4}$, significant, small effect size).
 - `LightGBM (Tweedie)` vs. `LightGBM (L2)` (MAE): mean difference `+0.0137` (`95% CI [0.0036, 0.0260]`, $d_z = +0.080$, Holm $p = 0.2627$, **not significant** after cluster-level testing).
 - `Croston SBA` vs. `Croston` (RMSSE): mean difference `-0.0037` (`95% CI [-0.0043, -0.0032]`, $d_z = -0.424$, Holm $p = 7.39 \times 10^{-58}$, significant).
-- `LightGBM (L2)` vs. `Moving Average` (unweighted RMSSE): mean difference `+0.0256` (`95% CI [0.0209, 0.0306]`, $d_z = +0.298$, Holm $p = 3.50 \times 10^{-12}$, significant)—confirming Moving Average's unweighted advantage across sparse SKUs, even though LightGBM (L2) ranks #1 on `RMSE` (`1.33`) and `Sampled Dollar-Weighted RMSSE` (`1.33`).
+- `LightGBM (L2)` vs. `Moving Average` (unweighted RMSSE): mean difference `+0.0256` (`95% CI [0.0209, 0.0306]`, $d_z = +0.298$, Holm $p = 3.50 \times 10^{-12}$, significant)—confirming Moving Average's unweighted advantage across sparse SKUs, even though LightGBM (L2) achieves the best combined `RMSE` (`1.8162`, mean fold rank `1.33`) and `Sampled Dollar-Weighted RMSSE` (`0.7971`, mean fold rank `1.33`). (*Note*: Aggregating to `item_id` cluster means for the Wilcoxon test gives equal weight to single-store and multi-store items, whereas the cluster bootstrap weights by series-fold pairs.)
 
 ### Empirical Asymmetric Prediction Intervals (`results/v2_1500/prediction_intervals_*.csv`)
 Asymmetric lower/upper residual quantiles (`r = y - y_hat`) are calibrated strictly on **Folds 1–2 (`84,000` observations)** with hierarchical fallback `(cat_id, demand_pattern, demand_level, horizon_bucket) -> (demand_pattern, demand_level, horizon_bucket) -> (cat_id, demand_pattern, horizon_bucket) -> (demand_level, horizon_bucket) -> (horizon_bucket) -> overall`, clamped to non-negative bounds, and evaluated on **Fold 3 (`42,000` observations)**:
 
-| Model | Nominal | Empirical Coverage | Mean Width | Interval Score |
-|---|---:|---:|---:|---:|
-| LightGBM (L2) | 80% | 78.44% | 2.103 | 4.668 |
-| LightGBM (L2) | 90% | 89.16% | 3.123 | 6.222 |
-| LightGBM (L2) | 95% | 94.81% | 4.136 | 7.984 |
-| LightGBM (Tweedie) | 80% | 78.72% | 2.145 | 4.723 |
-| LightGBM (Tweedie) | 90% | 89.56% | 3.122 | 6.252 |
-| LightGBM (Tweedie) | 95% | 94.90% | 4.159 | 7.968 |
+| Model | Nominal | Empirical Coverage | Mean Width | Interval Score | Median Cal Size |
+|---|---:|---:|---:|---:|---:|
+| LightGBM (L2) | 80% | 77.88% | 2.209 | 4.434 | 2,226 |
+| LightGBM (L2) | 90% | 88.54% | 3.147 | 5.684 | 2,226 |
+| LightGBM (L2) | 95% | 94.12% | 4.116 | 7.065 | 2,226 |
+| LightGBM (Tweedie) | 80% | 77.72% | 2.249 | 4.450 | 2,226 |
+| LightGBM (Tweedie) | 90% | 88.69% | 3.191 | 5.673 | 2,226 |
+| LightGBM (Tweedie) | 95% | 94.26% | 4.157 | 7.076 | 2,226 |
 
 Adding `demand_level` to the calibration hierarchy substantially improves segment calibration (90% Tweedie): `High`-demand coverage improves from `81.46%` (score `12.56`) to **`89.74%`** (score **`10.83`**), while `Low`-demand intervals tighten from width `1.84` (`96.84%`) to **`1.36`** (`87.54%`). These remain empirically calibrated intervals without formal conformal guarantees due to temporal dependence and limited calibration folds.
 
@@ -184,6 +184,11 @@ Assumptions: `L = 7`, `R = 7`, initial on-hand = `ceil(Reorder Point)`, lost-sal
 | LightGBM (L2) | Newsvendor Cost-Based | 3.22 | 4.64 | 10.39 | 96.39% | \$21,758.38 |
 | LightGBM (Tweedie) | Fixed SL 95% (Empirical) | 5.55 | 9.10 | 14.20 | 98.64% | \$23,945.22 |
 | LightGBM (Tweedie) | Newsvendor Cost-Based | 3.15 | 4.69 | 10.48 | 96.80% | \$21,941.18 |
+
+### Fixed Service-Level Comparison (`results/v2_1500/inventory_policy_comparison.csv`)
+In simulated Fold 3 runs, empirical safety-stock calibration (`L` and `L + R`) achieves high fill rates with lower simulated on-hand inventory than the Gaussian normal approximation (reflecting right-skewed forecast errors, **not** measured real-world savings):
+- At **90% nominal**: `LightGBM (L2)` empirical reaches `97.11%` fill rate (`11.09` avg on-hand vs. `15.83` normal); `LightGBM (Tweedie)` empirical reaches `97.41%` (`11.10` vs. `16.42`).
+- At **95% nominal**: `LightGBM (L2)` empirical reaches `98.52%` fill rate with **`25.23%`** lower simulated average on-hand inventory (`13.89` vs. `18.58` normal); `LightGBM (Tweedie)` empirical reaches `98.64%` fill rate with **`26.60%`** lower simulated average on-hand inventory (`14.20` vs. `19.35` normal).
 
 ### Newsvendor Cost Sensitivity & Lead-Time Robustness (`results/v2_1500/inventory_cost_sensitivity.csv`, `results/v2_1500/inventory_lead_time_robustness.csv`)
 - **Baseline (`h=\$0.02/day`, `c_u=\$1.00`, `cf=0.8772`)**: Newsvendor reduces total simulated cost vs. Fixed 95% Empirical (`\$21,941.18` vs. `\$23,945.22` for Tweedie; `\$21,758.38` vs. `\$23,505.28` for L2) by holding lower average inventory (`10.48` vs. `14.20` for Tweedie).
