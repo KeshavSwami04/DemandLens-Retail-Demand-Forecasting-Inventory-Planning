@@ -1,6 +1,7 @@
 """Leakage-free feature engineering for DemandLens."""
 
 from typing import List
+# pyrefly: ignore[missing-import]
 import numpy as np
 import pandas as pd
 
@@ -76,9 +77,9 @@ def add_calendar_and_price_features(df: pd.DataFrame) -> pd.DataFrame:
 def add_lag_and_rolling_features(df: pd.DataFrame) -> pd.DataFrame:
     """Add strictly historical lag and shifted rolling features for training rows.
 
-    Note: Must ONLY be called on observed history (e.g. d_num <= TRAIN_END_DAY)
-    or when computing static features; during 28-day validation, lags and rolling
-    features are computed recursively step-by-step from observed + predicted history.
+    Note: Must ONLY be called on observed history (e.g. d_num <= fold_train_end_day);
+    during 28-day validation, lags and rolling features are computed recursively
+    step-by-step from observed + predicted history.
     """
     out = df.sort_values(["id", "d_num"]).copy()
     grouped = out.groupby("id", observed=True)["sales"]
@@ -86,22 +87,27 @@ def add_lag_and_rolling_features(df: pd.DataFrame) -> pd.DataFrame:
     for lag in LAG_DAYS:
         out[f"lag_{lag}"] = grouped.shift(lag).astype("float32")
 
-    shifted = grouped.shift(1)
+    out["_shifted_sales"] = grouped.shift(1)
+    shifted_grp = out.groupby("id", observed=True)["_shifted_sales"]
+
     for w in ROLLING_MEAN_WINDOWS:
         out[f"rolling_mean_{w}"] = (
-            shifted.groupby(out["id"], observed=True)
-            .transform(lambda s: s.rolling(w, min_periods=w).mean())
+            shifted_grp.rolling(w, min_periods=w)
+            .mean()
+            .reset_index(level=0, drop=True)
             .astype("float32")
         )
 
     for w in ROLLING_STD_WINDOWS:
         out[f"rolling_std_{w}"] = (
-            shifted.groupby(out["id"], observed=True)
-            .transform(lambda s: s.rolling(w, min_periods=w).std())
+            shifted_grp.rolling(w, min_periods=w)
+            .std()
+            .reset_index(level=0, drop=True)
             .fillna(0.0)
             .astype("float32")
         )
 
+    out = out.drop(columns=["_shifted_sales"])
     return out
 
 

@@ -1,157 +1,189 @@
 # DemandLens — Retail Demand Forecasting & Inventory Planning
 
-## 1. Project Overview
+DemandLens is a retail demand forecasting and inventory replenishment project built on the Walmart M5 Forecasting dataset. It evaluates six forecasting approaches—two simple baselines (`Seasonal Naive`, `Moving Average`), two intermittent-demand estimators (`Croston`, `Croston SBA`), and two global gradient-boosted models (`LightGBM L2`, `LightGBM Tweedie`)—across a **3-fold rolling-origin backtest** on **1,500 stratified product-store series**, and calibrates a periodic-review inventory simulation using out-of-sample lead-time forecast errors.
 
-DemandLens is an end-to-end retail demand forecasting and inventory replenishment project built on the Walmart M5 Forecasting dataset. It compares simple time-series baselines (Seasonal Naive and 28-day Moving Average) against a global LightGBM regression model under a strict, fixed-origin 28-day recursive evaluation protocol, and translates the resulting forecasts into configurable safety stock, reorder point, and replenishment quantity recommendations.
+---
 
-## 2. Business Problem
+## 1. Problem Statement
 
-A retailer must decide how much inventory to order for each product-store SKU over a 28-day planning horizon:
-- **Underforecasting** leads to stockouts, lost sales, and lower customer satisfaction.
-- **Overforecasting** ties up working capital, increases holding costs, and risks spoilage or markdowns (especially in `FOODS`).
+A retailer must forecast daily unit demand over a 28-day horizon across thousands of heterogeneous SKUs—ranging from fast-moving food staples to slow-moving, zero-inflated hobby and household items—and translate those forecasts into replenishment decisions:
+- **Underforecasting** increases stockout risk and unmet demand.
+- **Overforecasting** ties up working capital and increases holding and spoilage costs.
 
-This project answers five practical questions:
-1. Can we forecast daily unit demand across diverse SKUs over a 28-day horizon?
-2. Which historical, calendar, and price features drive predictive accuracy?
-3. How does a global LightGBM model compare with simple baselines, and where does each win or lose?
-4. How can point forecasts and historical demand variability be translated into replenishment decisions?
-5. Where do forecasting models fail (e.g., intermittent zero-inflated series) and why?
+The project investigates:
+1. How global machine learning models (`LightGBM` with L2 vs. Tweedie objectives) compare against simple baselines and intermittent-demand methods (`Croston`, `SBA`) under strict rolling-origin recursive evaluation.
+2. Which segments (`Smooth` vs. `Intermittent`, `Low`/`Medium`/`High` demand, categories, stores) favor which forecasting method.
+3. How out-of-sample lead-time forecast errors can be used to calibrate safety stock and simulate a periodic-review replenishment policy.
 
-## 3. Dataset and Subset Selection
+---
 
-### Raw Data
-The project uses the five M5 Forecasting CSV files located in `m5-forecasting-accuracy/` (kept completely unchanged):
-- `sales_train_validation.csv` (30,490 series, `d_1` through `d_1913`)
-- `sales_train_evaluation.csv` (`d_1` through `d_1941`)
-- `calendar.csv` (dates, weekday, events, state-level SNAP indicators)
+## 2. Dataset and Limitations
+
+The raw Walmart M5 CSV files live in `m5-forecasting-accuracy/` (kept unmodified and excluded from git via `.gitignore`):
+- `sales_train_validation.csv` (30,490 product-store series, `d_1` to `d_1913`)
+- `sales_train_evaluation.csv` (`d_1` to `d_1941`)
+- `calendar.csv` (dates, day-of-week, holidays/events, state-level SNAP indicators)
 - `sell_prices.csv` (weekly store-item selling prices)
 - `sample_submission.csv`
 
-### Reproducible Stratified Subset (150 Series)
-To keep iteration fast and reproducible on a CPU without claiming full M5 competition leaderboard equivalence, `src/preprocessing.py` selects **150 representative product-store series** (`seed=42`) using **only pre-validation data (`d_1521` to `d_1885`)**:
-- **Categories**: `FOODS` (51), `HOBBIES` (51), `HOUSEHOLD` (48)
-- **Demand levels** (within-category tertiles): `Low` (50), `Medium` (50), `High` (50)
-- **Stores**: All 10 stores across CA, TX, and WI (`CA_1`..`CA_4`, `TX_1`..`TX_3`, `WI_1`..`WI_3`)
-- **Demand patterns**: `Intermittent` (114 series with >=50% zero-sales days) and `Smooth` (36 series)
+### Stratified 1,500-Series Subset
+To balance statistical breadth with local CPU/memory constraints (2.70 GB available RAM), `src/preprocessing.py` selects **1,500 series** (`--n-series 1500`, `seed=42`) using **only pre-origin data up to `d_1801`** (the earliest rolling-origin cutoff, `d_1437`–`d_1801` lookback, plus known `sell_price` at `d_1801`):
+- **Categories**: `FOODS` (510), `HOBBIES` (510), `HOUSEHOLD` (480)
+- **Stores**: Exactly `150` series per store across all 10 stores (`CA_1`–`CA_4`, `TX_1`–`TX_3`, `WI_1`–`WI_3`)
+- **Demand levels** (within-category tertiles): `Low` (500), `Medium` (500), `High` (500)
+- **Demand patterns**: `Intermittent` (1,087 series with >=50% zero-sales days), `Smooth` (413 series)
 
-Pre-launch rows before each item's first available `sell_price` week are removed, yielding **222,172** long-format observations saved to `data/processed/m5_subset.parquet`.
+Pre-launch rows prior to each SKU's first available `sell_price` week are removed, producing **2,283,880** long-format observations in `data/processed/m5_subset_1500.parquet`. A 150-series quick-test option (`--n-series 150`) is preserved.
 
-## 4. Project Architecture
+**Dataset limitations**: M5 does not contain stock-on-hand, stockout/lost-sales flags, supplier lead times, purchase orders, or promotion display indicators. Observed zero sales may therefore confound zero demand with out-of-stock periods.
+
+---
+
+## 3. Technical Architecture
 
 ```text
 DemandLens/
-├── data/
-│   └── processed/          # m5_subset.parquet, selected_series.csv
-├── m5-forecasting-accuracy/ # Unchanged raw M5 CSVs
-├── notebooks/
-│   └── demand_analysis.ipynb
+├── data/processed/            # m5_subset_1500.parquet, selected_series_1500.csv
+├── m5-forecasting-accuracy/   # Unchanged raw M5 CSVs (gitignored)
 ├── src/
-│   ├── data_loader.py      # Raw file discovery, verification, memory-efficient loading
-│   ├── preprocessing.py    # Pre-validation stratified sampling & Parquet export
+│   ├── data_loader.py         # Raw file verification and memory-efficient loading
+│   ├── preprocessing.py       # Pre-origin stratified sampling & Parquet export
 │   ├── feature_engineering.py # Causal lags, shifted rolling stats, calendar & price features
-│   ├── forecasting.py      # Seasonal Naive, Moving Average, recursive global LightGBM
-│   ├── evaluation.py       # WAPE, RMSE, RMSSE & segmented breakdowns
-│   ├── inventory.py        # Configurable safety stock, reorder point, order quantity
-│   └── visualization.py    # Focused EDA and evaluation plots
-├── results/                # metrics.csv, segmented CSVs, forecasts.csv, inventory_recommendations.csv
-├── figures/                # Generated PNG plots
-├── main.py                 # Reproducible end-to-end pipeline entry point
+│   ├── forecasting.py         # 6 models + 3-fold rolling-origin recursive backtesting
+│   ├── evaluation.py          # WAPE, RMSE, active-period RMSSE, sampled dollar-weighted RMSSE
+│   ├── inventory.py           # OOS error-calibrated safety stock & periodic-review simulation
+│   └── visualization.py       # 6 focused analytical plots
+├── tests/
+│   └── test_demandlens.py     # Unit tests (leakage, Croston/SBA, RMSSE, inventory)
+├── results/                   # Fold, combined, per-series, segment, and inventory CSVs
+├── figures/                   # Generated PNG plots
+├── main.py                    # Configurable CLI entry point
 ├── requirements.txt
 ├── README.md
 └── INTERVIEW_NOTES.md
 ```
 
-## 5. Exploratory Data Analysis Findings
+---
 
-All EDA was conducted strictly on the pre-validation training window (`d_1` to `d_1885`, 217,972 observations):
-- **High sparsity**: **61.72%** of all daily observations are zero sales. Overall mean daily sales is **1.2302** units (median **0.0**, max **239**).
-- **Category differences**:
-  - `FOODS`: highest mean demand (**1.931** units/day) and lowest zero-sales rate (**51.01%**).
-  - `HOUSEHOLD`: **0.935** units/day, **64.81%** zero-sales rate.
-  - `HOBBIES`: lowest mean demand (**0.816** units/day) and highest sparsity (**69.32%** zero-sales rate).
-- **Weekly seasonality**: Weekend demand is substantially higher (**1.469** on Saturday, **1.449** on Sunday) than mid-week (**1.087** on Tuesday, **1.092** on Wednesday).
-- **SNAP indicator**: State-active SNAP days are **associated with** higher average daily sales (**1.327** vs **1.183** on non-SNAP days), particularly in `FOODS`. (Because SNAP dates are correlated with early-month calendar timing, this reflects an observational association rather than a proven causal effect.)
-
-![Overall Sales Trend](figures/01_overall_sales_trend.png)
-![Weekly Seasonality and Categories](figures/03_weekly_seasonality_and_categories.png)
-![Sales Distribution and Zero-Sales Rate](figures/04_sales_distribution_and_zeros.png)
-
-## 6. Feature Engineering
+## 4. Feature Engineering
 
 All features in `src/feature_engineering.py` are strictly causal:
-- **Lag features**: `lag_1`, `lag_7`, `lag_14`, `lag_28` (capturing immediate momentum and 1-, 2-, and 4-week seasonal cycles).
-- **Shifted rolling statistics**: `rolling_mean_7`, `rolling_mean_14`, `rolling_mean_28`, `rolling_std_7`, `rolling_std_28`. Computed on `sales.shift(1)` so the target day's sales never enter its own predictors.
+- **Lag features**: `lag_1`, `lag_7`, `lag_14`, `lag_28`.
+- **Shifted rolling statistics**: `rolling_mean_7`, `rolling_mean_14`, `rolling_mean_28`, `rolling_std_7`, `rolling_std_28`, computed on `sales.shift(1)` so the target day never enters its own predictors.
 - **Calendar features**: `wday`, `month`, `year`, `is_weekend`, `has_event`, `event_type_1`, and state-matched `snap_active`.
-- **Price features**: `sell_price`, `price_change_1w` (week-over-week percentage change), and `price_rel_hist` (`sell_price` divided by the series' causal expanding historical mean price).
+- **Price features**: `sell_price`, `price_change_1w`, and `price_rel_hist` (`sell_price` divided by the series' causal expanding historical mean price).
 - **Static identifiers**: `item_id`, `dept_id`, `cat_id`, `store_id`, `state_id`.
 
-## 7. Forecasting Methodology
+*Note on interpretation*: Relationships learned between `snap_active`, `sell_price`, and sales—as well as tree split-gain importances—reflect predictive associations in observational data rather than established causal effects or measured price elasticity.
 
-Three models are trained and compared on the exact same 150 series:
-1. **Seasonal Naive**: Repeats the last observed 7-day weekly pattern (`d_1879`–`d_1885`) across the 28-day horizon.
-2. **Moving Average**: Uses each series' trailing 28-day average (`d_1858`–`d_1885`) at the forecast origin as a flat 28-day forecast.
-3. **Global LightGBM Regressor**: One LightGBM model trained across all 150 series (`n_estimators=400`, `learning_rate=0.05`, `num_leaves=31`, `min_child_samples=50`, `subsample=0.8`, `colsample_bytree=0.8`, `random_state=42`).
+---
 
-## 8. Time-Series Validation Strategy
+## 5. Forecasting Methods
 
-- **Chronological split**: Training uses `d_1` to `d_1885`; validation covers the fixed 28-day horizon `d_1886` to `d_1913`.
-- **Fixed-origin recursive forecasting**: At forecast origin `d_1885`, no validation sales (`d_1886`–`d_1913`) are ever used as inputs. For each day `t` from `1886` to `1913`, LightGBM predicts day `t`, clips negative values to `0.0`, appends the prediction to history, and recomputes lags and rolling statistics for day `t+1` from observed (`<= d_1885`) plus previously predicted (`d_1886..t-1`) values.
+1. **Seasonal Naive**: Repeats the last observed 7-day weekly pattern ending at the fold's forecast origin.
+2. **Moving Average**: Trailing 28-day mean at the fold's forecast origin, projected flat over 28 days.
+3. **Croston**: Classic Croston's intermittent-demand estimator (`alpha=0.1`) separating non-zero demand size and inter-demand interval, with safe handling for all-zero series.
+4. **Croston SBA**: Syntetos–Boylan Approximation applying the `(1 - alpha / 2)` bias correction to Croston's rate.
+5. **LightGBM (L2)**: Global `LGBMRegressor(objective="regression", n_estimators=400, learning_rate=0.05, num_leaves=31, min_child_samples=50, subsample=0.8, colsample_bytree=0.8, random_state=42)`.
+6. **LightGBM (Tweedie)**: Global `LGBMRegressor(objective="tweedie", tweedie_variance_power=1.5)` with identical features and hyperparameters for a controlled comparison.
 
-## 9. Evaluation Metrics and Results
+---
 
-- **WAPE** (Weighted Absolute Percentage Error): `sum(|y - y_hat|) / sum(|y|)`. Handles zero actuals at the individual observation level and weights errors by unit volume.
-- **RMSE** (Root Mean Squared Error): Penalizes large errors more heavily; aligns with L2 regression training.
-- **RMSSE** (Root Mean Squared Scaled Error): M5 competition metric scaling each series' validation MSE by its training-period one-step squared-difference MSE.
+## 6. Rolling-Origin Validation Design
 
-### Overall 28-Day Fixed-Origin Results (`results/metrics.csv`)
+Rather than a single 28-day split, `src/forecasting.py` runs **three independent 28-day rolling-origin folds**:
 
-| Model | WAPE | RMSE | RMSSE |
-|---|---:|---:|---:|
-| Seasonal Naive | 0.8990 | 2.4637 | 0.9834 |
-| Moving Average | 0.7813 | 1.9653 | 0.7467 |
-| LightGBM | 0.8145 | 1.9444 | 0.7636 |
+| Fold | Training ends | Forecast window |
+|---:|---|---|
+| 1 | `d_1801` | `d_1802`–`d_1829` |
+| 2 | `d_1843` | `d_1844`–`d_1871` |
+| 3 | `d_1885` | `d_1886`–`d_1913` |
 
-### Segmented Performance Highlights
+For every fold:
+- Training features are rebuilt strictly from observations `<= train_end_day`.
+- Both LightGBM models use **fixed-origin recursive forecasting**: each day `t` is predicted, clipped at `0.0`, appended to the series' history, and used to recompute lags and rolling statistics for `t+1`. Actual validation sales are never used as inputs.
+
+---
+
+## 7. Evaluation Metrics
+
+- **WAPE**: `sum(|y - y_hat|) / sum(|y|)`. Volume-weighted, scale-free, and safe for zero observations.
+- **RMSE**: `sqrt(mean((y - y_hat)^2))`. Penalizes large errors quadratically.
+- **Active-Period RMSSE**: For each series, leading zeros before the first non-zero sale in the training fold are excluded, and validation MSE is scaled by the training-period mean squared first differences. Series with undefined/zero denominators are explicitly excluded (`NaN`) rather than replaced with arbitrary constants.
+- **Sampled Product-Store Dollar-Weighted RMSSE**: Weights each series' RMSSE by its dollar sales (`sales * sell_price`) over the 28 days preceding each fold's origin. Because this experiment evaluates 1,500 bottom-level series rather than all 30,490 series across all 12 M5 hierarchy levels, this is reported explicitly as **Sampled Dollar-Weighted RMSSE** and **not** official M5 WRMSSE.
+
+---
+
+## 8. Results (1,500 Series, 3-Fold Rolling-Origin)
+
+### Combined 3-Fold Performance (`results/metrics_combined.csv`)
+
+| Model | WAPE | RMSE | RMSSE | Sampled Dollar-Weighted RMSSE |
+|---|---:|---:|---:|---:|
+| Seasonal Naive | 0.9499 | 2.4308 | 0.9247 | 1.0985 |
+| Moving Average | **0.7994** | 1.9099 | **0.6974** | 0.8266 |
+| Croston | 0.8785 | 2.0276 | 0.7262 | 0.8351 |
+| Croston SBA | 0.8637 | 2.0055 | 0.7225 | 0.8286 |
+| LightGBM (L2) | 0.8394 | **1.8162** | 0.7229 | **0.7971** |
+| LightGBM (Tweedie) | 0.8514 | 1.8483 | 0.7154 | 0.8013 |
+
+### Segment-Level Findings
 - **Smooth vs. Intermittent (`results/metrics_by_pattern.csv`)**:
-  - On **Smooth** series (36 series), **LightGBM outperforms both baselines on all three metrics** (WAPE `0.6246` vs `0.6273`, RMSE `3.0121` vs `3.0149`, RMSSE `0.7624` vs `0.7704`).
-  - On **Intermittent** series (114 series, 76% of the subset), LightGBM still achieves the lowest **RMSE** (`1.4524` vs `1.4871`), but **Moving Average achieves lower WAPE (`1.0241` vs `1.1142`) and RMSSE (`0.7392` vs `0.7640`)**.
-- **By Category (`results/metrics_by_category.csv`)**: LightGBM beats Moving Average on RMSE in `FOODS` (`2.5045` vs `2.5268`) and `HOUSEHOLD` (`1.2564` vs `1.3573`), while `HOBBIES` (69.3% zeros) favors Moving Average.
+  - On **Smooth** series (413 series), **LightGBM (L2)** achieves the best performance across all three metrics (WAPE `0.6461`, RMSE `2.9249`, RMSSE `0.7088`), beating Moving Average (`0.6476` / `3.1234` / `0.7176`) and Seasonal Naive (`0.8058` / `3.9293` / `0.9515`).
+  - On **Intermittent** series (1,087 series, 72.5% of sample), **Moving Average** achieves the lowest WAPE (`1.0994`) and RMSSE (`0.6897`), while **LightGBM (L2)** has the lowest RMSE (`1.1408`) and **LightGBM (Tweedie)** improves over L2 on both WAPE (`1.2058` vs `1.2214`) and RMSSE (`0.7104` vs `0.7283`).
+- **Low vs. High Demand (`results/metrics_by_demand_level.csv`)**:
+  - **Low-demand**: `Moving Average` leads on WAPE (`1.3719`) and RMSSE (`0.6533`); `LightGBM (Tweedie)` leads on RMSE (`0.6163`) and beats `LightGBM (L2)` on all three metrics.
+  - **High-demand**: `LightGBM (L2)` leads on RMSE (`2.9196`) and RMSSE (`0.7214`), closely matching `Moving Average` on WAPE (`0.6780` vs `0.6732`).
+- **Croston vs. SBA**: `Croston SBA` beats classic `Croston` across every metric and segment, confirming its theoretical bias reduction on intermittent series.
 
-![Model Comparison and Feature Importance](figures/06_model_comparison_and_feature_importance.png)
-![Actual vs Predicted Examples](figures/07_actual_vs_predicted_examples.png)
+![Combined Model Comparison](figures/05_combined_model_comparison.png)
+![Model Performance Across Folds](figures/02_model_performance_across_folds.png)
+![Intermittent vs Smooth Comparison](figures/03_intermittent_vs_smooth_comparison.png)
 
-## 10. Inventory Planning Methodology
+---
 
-`src/inventory.py` translates the 28-day LightGBM forecasts into a configurable periodic-review replenishment policy (default: `lead_time_days=7`, `review_period_days=7`, `service_level=0.95`, `z=1.6449`):
-- `Expected Lead-Time Demand = sum of daily forecasts for the first L days` (days `1..lead_time_days` of the forecast horizon)
-- `Safety Stock = z * hist_std_daily * sqrt(L)` where `hist_std_daily` is the pre-validation 90-day historical daily demand standard deviation (strictly prior to `d_1885`). This is a simplified **demand-variability-based** safety-stock approximation assuming independent daily demand across the lead time (it does not estimate forecast-error residuals).
-- `Reorder Point = Expected Lead-Time Demand + Safety Stock`
-- `Order-Up-To Target = sum of daily forecasts for the first (L + R) days + Safety Stock` (covering the `7 + 7 = 14`-day protection period within the 28-day horizon)
-- `Recommended Order Quantity = ceil(Order-Up-To Target)`
+## 9. Inventory Policy and Simulation (`src/inventory.py`)
 
-Outputs are saved to `results/inventory_recommendations.csv`. Because M5 does not include actual on-hand inventory, outstanding purchase orders, supplier lead times, or stockout logs, `recommended_order_qty` assumes **zero starting inventory and zero open purchase orders**. In a real retail system, net replenishment would be computed using **Inventory Position** (`On-Hand + On-Order - Backorders`), ordering `max(0, ceil(Order-Up-To Target - Inventory Position))` at review or when Inventory Position drops to or below the Reorder Point.
+Using `LightGBM (Tweedie)` predictions, `src/inventory.py` calibrates safety stock from **out-of-sample lead-time cumulative forecast errors** (`e_LT = sum_{t=1..L} (actual_t - pred_t)`) in Folds 1 and 2, pooled by `(cat_id, demand_pattern)` segment:
+- `Expected Lead-Time Demand` = sum of daily forecasts over the first `L = 7` days.
+- `Safety Stock = z * sigma_LT_segment` (`service_level = 0.95`, `z = 1.6449`).
+- `Reorder Point = Expected Lead-Time Demand + Safety Stock`.
+- `Order-Up-To Target = sum of daily forecasts over the first (L + R = 14) days + Safety Stock`.
 
-## 11. Key Findings
+### Fold 3 Periodic-Review Simulation (`d_1886`–`d_1913`)
+Assumptions: initial on-hand = `ceil(Reorder Point)`, review period `R = 7` days, lead time `L = 7` days, lost-sales treatment for unmet demand.
 
-1. **Both Moving Average and LightGBM beat Seasonal Naive** by ~10–13% on WAPE and ~22–24% on RMSSE because repeating a single week (`d_1879..d_1885`) amplifies recent noise on sparse SKUs.
-2. **Global L2 LightGBM excels on smooth, higher-volume demand** (`Smooth` series, `High` demand, `HOUSEHOLD`), where rolling momentum and predictive calendar/SNAP associations are informative. Note that feature importance reflects predictive utility in tree splits, not causal impact or measured price elasticity.
-3. **Why Moving Average edges out LightGBM on aggregate WAPE**: 76% of the representative subset is intermittent. Under L2 loss and 28-step recursive forecasting, LightGBM produces small positive predictions on zero-heavy days, which lowers squared error (RMSE) but increases absolute percentage error (WAPE) relative to a flat 28-day mean.
+| Segment | Series | Stockout Rate | Avg On-Hand | Unmet Demand (Units) | Replenished (Units) | Mean Fill Rate |
+|---|---:|---:|---:|---:|---:|---:|
+| Overall | 1,500 | 0.79% | 14.94 | 1,705 | 50,175 | 98.82% |
+| Intermittent | 1,087 | 0.78% | 9.26 | 720 | 16,926 | 98.71% |
+| Smooth | 413 | 0.81% | 29.89 | 985 | 33,249 | 99.10% |
 
-## 12. Limitations
+*Disclaimer*: This is a historical-demand simulation under explicit assumptions, not a measured Walmart inventory optimization result.
 
-- **150-series subset**: Results illustrate methodology on a stratified sample and do not represent full 30,490-series M5 competition performance.
-- **L2 loss on zero-inflated counts**: Using Tweedie or Poisson objectives, or two-stage hurdle models, would likely improve WAPE/RMSSE on intermittent SKUs.
-- **Recursive error drift**: Predicting 28 steps recursively without direct multi-horizon models can accumulate bias on sparse series.
-- **Simulated inventory**: No actual stock-on-hand, backorder, or supplier lead-time data is available in M5.
+![Inventory Simulation Results](figures/06_inventory_simulation_results.png)
 
-## 13. Installation and Execution
+---
+
+## 10. Reproduction Instructions
 
 ```bash
 pip install -r requirements.txt
-python main.py
+
+# Run unit tests
+python -m unittest discover -s tests -v
+
+# Quick 150-series 3-fold test (~1.5 min)
+python main.py --n-series 150 --results-dir results/quick_150 --figures-dir figures/quick_150
+
+# Full 1,500-series 3-fold experiment (~6 min)
+python main.py --n-series 1500 --results-dir results --figures-dir figures
 ```
 
-To run the analysis notebook from top to bottom:
-```bash
-jupyter nbconvert --to notebook --execute --inplace notebooks/demand_analysis.ipynb
-```
+---
+
+## 11. Limitations and Future Improvements
+
+- **Sampled vs. full hierarchy**: Full 30,490-series / 12-level official WRMSSE was omitted because melting all 30,490 series (~45M rows) exceeds the host's 2.70 GB available RAM.
+- **Recursive drift on sparse series**: Predicting 28 steps recursively can accumulate slight positive bias on intermittent SKUs compared to a flat moving average. Direct multi-horizon models or two-stage hurdle models are natural next steps.
+- **Pooled safety stock**: With 2 calibration folds per series, lead-time error standard deviation is pooled at the `(cat_id, demand_pattern)` level rather than estimated per SKU.

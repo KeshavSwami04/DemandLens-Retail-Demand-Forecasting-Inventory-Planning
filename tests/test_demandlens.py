@@ -1,0 +1,181 @@
+"""Focused unit tests for DemandLens time-series features, models, metrics, and inventory."""
+
+import math
+import unittest
+import lightgbm as lgb
+import numpy as np
+import pandas as pd
+
+from src.evaluation import (
+    compute_metrics,
+    compute_pre_origin_dollar_weights,
+    compute_series_rmsse_denominators,
+)
+from src.feature_engineering import (
+    CATEGORICAL_FEATURES,
+    FEATURE_COLUMNS,
+    add_calendar_and_price_features,
+    add_lag_and_rolling_features,
+    compute_step_sales_features,
+)
+from src.forecasting import (
+    DEFAULT_FOLDS,
+    croston_point_forecast,
+    run_single_fold,
+)
+from src.inventory import (
+    InventoryConfig,
+    estimate_oos_lead_time_error_std,
+    generate_inventory_recommendations,
+    simulate_periodic_review_inventory,
+)
+
+
+def _make_synthetic_panel(n_series: int = 4, n_days: int = 80) -> pd.DataFrame:
+    rows = []
+    dates = pd.date_range("2016-01-01", periods=n_days, freq="D")
+    weekdays = ["Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday"]
+    for s_idx in range(n_series):
+        sid = f"ITEM_{s_idx}_CA_1_validation"
+        for d_idx in range(1, n_days + 1):
+            rows.append(
+                {
+                    "id": sid,
+                    "item_id": f"ITEM_{s_idx}",
+                    "dept_id": "FOODS_1",
+                    "cat_id": "FOODS",
+                    "store_id": "CA_1",
+                    "state_id": "CA",
+                    "d": f"d_{d_idx}",
+                    "d_num": d_idx,
+                    "date": dates[d_idx - 1],
+                    "wm_yr_wk": 11601 + (d_idx - 1) // 7,
+                    "weekday": weekdays[(d_idx - 1) % 7],
+                    "wday": ((d_idx - 1) % 7) + 1,
+                    "month": dates[d_idx - 1].month,
+                    "year": dates[d_idx - 1].year,
+                    "event_name_1": "None",
+                    "event_type_1": "None",
+                    "snap_CA": 1 if d_idx % 10 == 0 else 0,
+                    "snap_TX": 0,
+                    "snap_WI": 0,
+                    "sell_price": 2.5 + 0.1 * s_idx,
+                    "demand_level": "Medium",
+                    "demand_pattern": "Smooth" if s_idx % 2 == 0 else "Intermittent",
+                    "snap_active": 1 if d_idx % 10 == 0 else 0,
+                    "sales": float((d_idx + s_idx) % 5),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+class TestDemandLens(unittest.TestCase):
+    def test_lag_and_rolling_features_no_target_leakage(self) -> None:
+        df = _make_synthetic_panel(n_series=1, n_days=40)
+        feat = add_lag_and_rolling_features(add_calendar_and_price_features(df))
+        row_35 = feat[feat["d_num"] == 35].iloc[0]
+        sales_arr = df.sort_values("d_num")["sales"].to_numpy()
+        # d_num=35 corresponds to index 34; shifted rolling mean 7 uses indices 27..33
+        self.assertAlmostEqual(row_35["lag_1"], sales_arr[33], places=5)
+        self.assertAlmostEqual(row_35["lag_7"], sales_arr[27], places=5)
+        self.assertAlmostEqual(row_35["rolling_mean_7"], float(np.mean(sales_arr[27:34])), places=5)
+        self.assertAlmostEqual(row_35["rolling_mean_28"], float(np.mean(sales_arr[6:34])), places=5)
+
+    def test_recursive_forecast_no_validation_leakage(self) -> None:
+        df1 = _make_synthetic_panel(n_series=3, n_days=80)
+        df2 = df1.copy()
+        # Corrupt validation actuals (d_num > 52) in df2
+        df2.loc[df2["d_num"] > 52, "sales"] = 9999.0
+
+        f1 = add_calendar_and_price_features(df1)
+        f2 = add_calendar_and_price_features(df2)
+
+        out1, _ = run_single_fold(f1, fold_id=1, train_end_day=52, val_start_day=53, val_end_day=80, seed=42)
+        out2, _ = run_single_fold(f2, fold_id=1, train_end_day=52, val_start_day=53, val_end_day=80, seed=42)
+
+        np.testing.assert_allclose(out1["pred_lgbm_l2"], out2["pred_lgbm_l2"], rtol=1e-6)
+        np.testing.assert_allclose(out1["pred_lgbm_tweedie"], out2["pred_lgbm_tweedie"], rtol=1e-6)
+        self.assertTrue((out1["pred_lgbm_tweedie"] >= 0.0).all())
+        self.assertTrue(np.isfinite(out1["pred_lgbm_tweedie"]).all())
+
+    def test_rolling_origin_date_boundaries(self) -> None:
+        self.assertEqual(len(DEFAULT_FOLDS), 3)
+        for fold_id, train_end, val_start, val_end in DEFAULT_FOLDS:
+            self.assertEqual(val_start, train_end + 1)
+            self.assertEqual(val_end - val_start + 1, 28)
+
+    def test_croston_and_sba_edge_cases(self) -> None:
+        self.assertEqual(croston_point_forecast(np.zeros(30)), 0.0)
+        self.assertEqual(croston_point_forecast(np.zeros(30), sba=True), 0.0)
+        y = np.array([0, 0, 4, 0, 0, 4, 0, 0, 4], dtype=float)
+        c_val = croston_point_forecast(y, alpha=0.1, sba=False)
+        sba_val = croston_point_forecast(y, alpha=0.1, sba=True)
+        self.assertGreater(c_val, 0.0)
+        self.assertAlmostEqual(sba_val, c_val * 0.95, places=6)
+
+    def test_rmsse_active_period_and_weighted_metric(self) -> None:
+        # Leading zeros before first non-zero sale should be excluded from RMSSE denominator
+        train_df = pd.DataFrame(
+            {
+                "id": ["A"] * 6 + ["CONST"] * 4,
+                "d_num": [1, 2, 3, 4, 5, 6, 1, 2, 3, 4],
+                "sales": [0.0, 0.0, 2.0, 4.0, 2.0, 4.0, 3.0, 3.0, 3.0, 3.0],
+                "sell_price": [1.0] * 10,
+            }
+        )
+        denoms = compute_series_rmsse_denominators(train_df)
+        # Active sales for A are [2, 4, 2, 4] -> diffs [2, -2, 2] -> squared diffs [4, 4, 4] -> mean = 4.0
+        self.assertAlmostEqual(denoms["A"], 4.0, places=6)
+        self.assertTrue(np.isnan(denoms["CONST"]))
+
+        weights = compute_pre_origin_dollar_weights(train_df, train_end_day=6, lookback_days=4)
+        self.assertAlmostEqual(float(weights.sum()), 1.0, places=6)
+
+        m = compute_metrics(
+            y_true=np.array([2.0, 2.0, 3.0, 3.0]),
+            y_pred=np.array([0.0, 0.0, 3.0, 3.0]),
+            series_ids=np.array(["A", "A", "CONST", "CONST"]),
+            rmsse_denoms=denoms,
+            dollar_weights=weights,
+        )
+        # For A: MSE=4.0, denom=4.0 -> RMSSE=1.0; CONST is excluded (zero denominator)
+        self.assertAlmostEqual(m["RMSSE"], 1.0, places=6)
+        self.assertEqual(m["n_valid_rmsse_series"], 1)
+        self.assertAlmostEqual(m["Sampled_Dollar_Weighted_RMSSE"], 1.0, places=6)
+
+    def test_inventory_oos_calibration_and_simulation(self) -> None:
+        # Build 2 calibration folds + 1 target fold
+        rows = []
+        for fold in (1, 2, 3):
+            for d in range(1, 29):
+                rows.append(
+                    {
+                        "fold": fold,
+                        "id": "S1",
+                        "item_id": "S1",
+                        "cat_id": "FOODS",
+                        "store_id": "CA_1",
+                        "demand_level": "Medium",
+                        "demand_pattern": "Smooth",
+                        "d_num": (fold - 1) * 28 + d,
+                        "sales": 2.0 if d <= 14 else 1.0,
+                        "pred_lgbm_tweedie": 2.0 if fold < 3 else (2.0 if d <= 7 else 4.0),
+                    }
+                )
+        df = pd.DataFrame(rows)
+        cfg = InventoryConfig(lead_time_days=7, review_period_days=7, service_level=0.95)
+        inv = generate_inventory_recommendations(df, "pred_lgbm_tweedie", target_fold=3, config=cfg)
+        row = inv.iloc[0]
+        # Fold 3 first 7 days = 7 * 2.0 = 14.0; days 8..14 = 7 * 4.0 = 28.0 -> L+R = 42.0
+        self.assertAlmostEqual(row["expected_lead_time_demand"], 14.0, places=5)
+        self.assertEqual(row["recommended_order_qty"], math.ceil(42.0 + row["safety_stock"]))
+
+        sim_ps, sim_sum = simulate_periodic_review_inventory(df, inv, target_fold=3, config=cfg)
+        self.assertEqual(len(sim_ps), 1)
+        self.assertEqual(sim_sum.iloc[0]["Segment"], "Overall")
+        self.assertGreaterEqual(sim_ps.iloc[0]["fill_rate"], 0.0)
+        self.assertLessEqual(sim_ps.iloc[0]["fill_rate"], 1.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

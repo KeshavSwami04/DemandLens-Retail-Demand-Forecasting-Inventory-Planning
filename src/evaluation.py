@@ -1,6 +1,7 @@
-"""Evaluation metrics (WAPE, RMSE, RMSSE) and segmented error analysis for DemandLens."""
+"""Evaluation metrics (WAPE, RMSE, active-period RMSSE, sampled dollar-weighted RMSSE) for DemandLens."""
 
 from typing import Dict, List, Tuple
+# pyrefly: ignore[missing-import]
 import numpy as np
 import pandas as pd
 
@@ -11,15 +12,49 @@ def compute_series_rmsse_denominators(
     sales_col: str = "sales",
     day_col: str = "d_num",
 ) -> pd.Series:
-    """Compute the M5 RMSSE scaling denominator for each series over its active training history.
+    """Compute M5 RMSSE scaling denominator over each series' active-selling period.
 
-    Denominator_i = (1 / (T_i - 1)) * sum_{t=2}^{T_i} (y_{i,t} - y_{i,t-1})^2
+    Consistent with M5 methodology, leading zero-sales observations before the first
+    non-zero sale are excluded so the scaling denominator begins at the first non-zero sale.
+    Series with fewer than 2 active observations or zero first-difference variance receive NaN.
     """
     ordered = train_df.sort_values([id_col, day_col])
-    diffs_sq = ordered.groupby(id_col, observed=True)[sales_col].diff().pow(2)
-    denom = diffs_sq.groupby(ordered[id_col], observed=True).mean()
-    denom.index = denom.index.astype(str)
-    return denom
+    denoms: Dict[str, float] = {}
+
+    for sid, grp in ordered.groupby(id_col, observed=True):
+        y = grp[sales_col].to_numpy(dtype=np.float64)
+        nz = np.flatnonzero(y > 0)
+        if len(nz) == 0:
+            denoms[str(sid)] = np.nan
+            continue
+        active_y = y[int(nz[0]) :]
+        if len(active_y) < 2:
+            denoms[str(sid)] = np.nan
+            continue
+        diffs_sq = np.diff(active_y) ** 2
+        mean_diff_sq = float(np.mean(diffs_sq))
+        denoms[str(sid)] = mean_diff_sq if mean_diff_sq > 0.0 else np.nan
+
+    return pd.Series(denoms, dtype=np.float64)
+
+
+def compute_pre_origin_dollar_weights(
+    train_df: pd.DataFrame,
+    train_end_day: int,
+    lookback_days: int = 28,
+) -> pd.Series:
+    """Compute normalized dollar-sales weights over the 28 days preceding train_end_day."""
+    window = train_df[
+        (train_df["d_num"] >= train_end_day - lookback_days + 1)
+        & (train_df["d_num"] <= train_end_day)
+    ].copy()
+    window["dollar_sales"] = window["sales"].astype(np.float64) * window["sell_price"].astype(np.float64)
+    totals = window.groupby("id", observed=True)["dollar_sales"].sum()
+    totals.index = totals.index.astype(str)
+    total_sum = float(totals.sum())
+    if total_sum > 0.0:
+        return totals / total_sum
+    return pd.Series(np.nan, index=totals.index, dtype=np.float64)
 
 
 def compute_metrics(
@@ -27,8 +62,9 @@ def compute_metrics(
     y_pred: np.ndarray,
     series_ids: np.ndarray,
     rmsse_denoms: pd.Series,
+    dollar_weights: pd.Series = None,
 ) -> Dict[str, float]:
-    """Compute aggregate WAPE, RMSE, and mean per-series RMSSE with safe zero handling."""
+    """Compute WAPE, RMSE, mean per-series RMSSE, and sampled dollar-weighted RMSSE."""
     y_true = np.asarray(y_true, dtype=np.float64)
     y_pred = np.asarray(y_pred, dtype=np.float64)
 
@@ -45,66 +81,144 @@ def compute_metrics(
         rmsse_per_series = np.sqrt(mse_by_series[valid_mask] / aligned_denom[valid_mask])
         rmsse = float(rmsse_per_series.mean())
     else:
+        rmsse_per_series = pd.Series(dtype=np.float64)
         rmsse = np.nan
+
+    weighted_rmsse = np.nan
+    if dollar_weights is not None and len(rmsse_per_series) > 0:
+        w = dollar_weights.reindex(rmsse_per_series.index).fillna(0.0)
+        w_sum = float(w.sum())
+        if w_sum > 0.0:
+            weighted_rmsse = float((rmsse_per_series * (w / w_sum)).sum())
 
     return {
         "WAPE": wape,
         "RMSE": rmse,
         "RMSSE": rmsse,
+        "Sampled_Dollar_Weighted_RMSSE": weighted_rmsse,
         "n_valid_rmsse_series": int(valid_mask.sum()),
     }
 
 
-def evaluate_models(
-    val_df: pd.DataFrame,
+def evaluate_rolling_backtest(
+    full_df: pd.DataFrame,
+    val_preds_df: pd.DataFrame,
     pred_cols: Dict[str, str],
-    rmsse_denoms: pd.Series,
-) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Evaluate all models overall and segmented by category, demand level, and demand pattern."""
-    overall_rows: List[dict] = []
-    cat_rows: List[dict] = []
-    lvl_rows: List[dict] = []
-    pat_rows: List[dict] = []
+) -> Dict[str, pd.DataFrame]:
+    """Evaluate all models by fold, combined across folds, per series, and by segments."""
+    fold_rows: List[dict] = []
+    per_series_rows: List[dict] = []
 
-    for model_name, col in pred_cols.items():
-        m = compute_metrics(
-            val_df["sales"].to_numpy(),
-            val_df[col].to_numpy(),
-            val_df["id"].to_numpy(),
-            rmsse_denoms,
-        )
-        overall_rows.append({"Model": model_name, **m})
-
-        for cat, grp in val_df.groupby("cat_id", observed=True):
-            mc = compute_metrics(
-                grp["sales"].to_numpy(),
-                grp[col].to_numpy(),
-                grp["id"].to_numpy(),
-                rmsse_denoms,
-            )
-            cat_rows.append({"Model": model_name, "cat_id": str(cat), **mc})
-
-        for lvl, grp in val_df.groupby("demand_level", observed=True):
-            ml = compute_metrics(
-                grp["sales"].to_numpy(),
-                grp[col].to_numpy(),
-                grp["id"].to_numpy(),
-                rmsse_denoms,
-            )
-            lvl_rows.append({"Model": model_name, "demand_level": str(lvl), **ml})
-
-        for pat, grp in val_df.groupby("demand_pattern", observed=True):
-            mp = compute_metrics(
-                grp["sales"].to_numpy(),
-                grp[col].to_numpy(),
-                grp["id"].to_numpy(),
-                rmsse_denoms,
-            )
-            pat_rows.append({"Model": model_name, "demand_pattern": str(pat), **mp})
-
-    return (
-        pd.DataFrame(overall_rows),
-        pd.DataFrame(cat_rows),
-        pd.DataFrame(lvl_rows),
-        pd.DataFrame(pat_rows),
+    folds_meta = (
+        val_preds_df[["fold", "train_end_day"]]
+        .drop_duplicates()
+        .sort_values("fold")
+        .to_records(index=False)
     )
+
+    fold_denoms: Dict[int, pd.Series] = {}
+    fold_weights: Dict[int, pd.Series] = {}
+
+    for fold_id, train_end_day in folds_meta:
+        fold_id = int(fold_id)
+        train_end_day = int(train_end_day)
+        train_slice = full_df[full_df["d_num"] <= train_end_day]
+        denoms = compute_series_rmsse_denominators(train_slice)
+        weights = compute_pre_origin_dollar_weights(train_slice, train_end_day, lookback_days=28)
+        fold_denoms[fold_id] = denoms
+        fold_weights[fold_id] = weights
+
+        f_df = val_preds_df[val_preds_df["fold"] == fold_id]
+        for model_name, col in pred_cols.items():
+            m = compute_metrics(
+                f_df["sales"].to_numpy(),
+                f_df[col].to_numpy(),
+                f_df["id"].to_numpy(),
+                denoms,
+                weights,
+            )
+            fold_rows.append({"Fold": fold_id, "Train_End_Day": train_end_day, "Model": model_name, **m})
+
+            # Per-series metrics for this fold
+            s_eval = f_df.groupby(
+                ["id", "cat_id", "store_id", "demand_level", "demand_pattern"], observed=True
+            ).apply(
+                lambda g: pd.Series(
+                    {
+                        "actual_sum": float(g["sales"].sum()),
+                        "pred_sum": float(g[col].sum()),
+                        "abs_err_sum": float(np.abs(g["sales"] - g[col]).sum()),
+                        "mse": float(np.mean((g["sales"] - g[col]) ** 2)),
+                    }
+                ),
+                include_groups=False,
+            ).reset_index()
+            s_eval["Fold"] = fold_id
+            s_eval["Model"] = model_name
+            s_eval["denom"] = s_eval["id"].astype(str).map(denoms)
+            s_eval["RMSSE"] = np.where(
+                s_eval["denom"].notna() & (s_eval["denom"] > 0),
+                np.sqrt(s_eval["mse"] / s_eval["denom"]),
+                np.nan,
+            )
+            s_eval["dollar_weight"] = s_eval["id"].astype(str).map(weights).fillna(0.0)
+            per_series_rows.append(s_eval)
+
+    fold_df = pd.DataFrame(fold_rows)
+    per_series_df = pd.concat(per_series_rows, ignore_index=True)
+
+    # Combined metrics across all 3 folds (mean of fold-level RMSSE & weighted RMSSE; pooled WAPE & RMSE)
+    combined_rows: List[dict] = []
+    for model_name, col in pred_cols.items():
+        y_true = val_preds_df["sales"].to_numpy(dtype=np.float64)
+        y_pred = val_preds_df[col].to_numpy(dtype=np.float64)
+        total_act = np.sum(np.abs(y_true))
+        wape = float(np.sum(np.abs(y_true - y_pred)) / total_act) if total_act > 0 else np.nan
+        rmse = float(np.sqrt(np.mean((y_true - y_pred) ** 2)))
+        m_folds = fold_df[fold_df["Model"] == model_name]
+        combined_rows.append(
+            {
+                "Model": model_name,
+                "WAPE": wape,
+                "RMSE": rmse,
+                "RMSSE": float(m_folds["RMSSE"].mean()),
+                "Sampled_Dollar_Weighted_RMSSE": float(m_folds["Sampled_Dollar_Weighted_RMSSE"].mean()),
+                "Folds": len(m_folds),
+            }
+        )
+    combined_df = pd.DataFrame(combined_rows)
+
+    def _segment_table(seg_col: str) -> pd.DataFrame:
+        rows: List[dict] = []
+        for model_name, col in pred_cols.items():
+            for seg_val, grp in val_preds_df.groupby(seg_col, observed=True):
+                y_t = grp["sales"].to_numpy(dtype=np.float64)
+                y_p = grp[col].to_numpy(dtype=np.float64)
+                act = np.sum(np.abs(y_t))
+                wape = float(np.sum(np.abs(y_t - y_p)) / act) if act > 0 else np.nan
+                rmse = float(np.sqrt(np.mean((y_t - y_p) ** 2)))
+                ps = per_series_df[
+                    (per_series_df["Model"] == model_name)
+                    & (per_series_df[seg_col].astype(str) == str(seg_val))
+                ]
+                rmsse = float(ps["RMSSE"].mean()) if ps["RMSSE"].notna().any() else np.nan
+                rows.append(
+                    {
+                        "Model": model_name,
+                        seg_col: str(seg_val),
+                        "WAPE": wape,
+                        "RMSE": rmse,
+                        "RMSSE": rmsse,
+                    }
+                )
+        return pd.DataFrame(rows)
+
+    return {
+        "by_fold": fold_df,
+        "combined": combined_df,
+        "per_series": per_series_df,
+        "by_category": _segment_table("cat_id"),
+        "by_store": _segment_table("store_id"),
+        "by_demand_level": _segment_table("demand_level"),
+        "by_pattern": _segment_table("demand_pattern"),
+    }

@@ -1,121 +1,258 @@
-"""Simulated inventory replenishment policy built on 28-day demand forecasts."""
+"""Out-of-sample forecast-error-calibrated inventory policy and periodic-review simulation."""
 
 from dataclasses import dataclass
 from statistics import NormalDist
+from typing import Dict, List, Tuple
 # pyrefly: ignore[missing-import]
 import numpy as np
 import pandas as pd
 
-from src.preprocessing import TRAIN_END_DAY
-
 
 @dataclass(frozen=True)
 class InventoryConfig:
-    """Configurable assumptions for the simulated replenishment policy."""
+    """Configurable assumptions for the periodic-review replenishment policy."""
 
     lead_time_days: int = 7
     review_period_days: int = 7
     service_level: float = 0.95
-    history_lookback_days: int = 90
+
+
+def estimate_oos_lead_time_error_std(
+    calibration_df: pd.DataFrame,
+    forecast_col: str,
+    lead_time_days: int = 7,
+    min_segment_obs: int = 5,
+) -> Tuple[pd.DataFrame, float]:
+    """Estimate lead-time cumulative forecast error std from out-of-sample rolling folds.
+
+    Computes e_LT = sum_{t=1..L} (actual_t - pred_t) per series and fold, then pools
+    within (cat_id, demand_pattern) segments (with fallback to overall pooled std).
+    """
+    ordered = calibration_df.sort_values(["fold", "id", "d_num"])
+    lt_rows: List[dict] = []
+    for (fold_id, sid), grp in ordered.groupby(["fold", "id"], observed=True):
+        head = grp.iloc[:lead_time_days]
+        lt_err = float((head["sales"] - head[forecast_col]).sum())
+        lt_rows.append(
+            {
+                "fold": int(fold_id),
+                "id": str(sid),
+                "cat_id": str(head["cat_id"].iloc[0]),
+                "demand_pattern": str(head["demand_pattern"].iloc[0]),
+                "lt_error": lt_err,
+            }
+        )
+
+    err_df = pd.DataFrame(lt_rows)
+    pooled_std = float(err_df["lt_error"].std(ddof=1)) if len(err_df) > 1 else 0.0
+
+    seg_stats = (
+        err_df.groupby(["cat_id", "demand_pattern"], observed=True)["lt_error"]
+        .agg(n_obs="count", lt_error_std="std")
+        .reset_index()
+    )
+    seg_stats["lt_error_std"] = np.where(
+        (seg_stats["n_obs"] >= min_segment_obs) & seg_stats["lt_error_std"].notna(),
+        seg_stats["lt_error_std"],
+        pooled_std,
+    )
+    return seg_stats, pooled_std
 
 
 def generate_inventory_recommendations(
-    train_df: pd.DataFrame,
-    val_forecasts_df: pd.DataFrame,
-    forecast_col: str = "pred_lightgbm",
+    val_preds_df: pd.DataFrame,
+    forecast_col: str = "pred_lgbm_tweedie",
+    target_fold: int = 3,
     config: InventoryConfig = InventoryConfig(),
 ) -> pd.DataFrame:
-    """Translate 28-day demand forecasts into safety stock, reorder point, and order quantity.
+    """Build replenishment recommendations calibrated from prior out-of-sample folds.
 
-    - Expected lead-time demand sums daily forecasts over the first `lead_time_days` (L).
-    - Safety stock uses pre-validation daily demand standard deviation (`hist_std_daily`
-      over the last `history_lookback_days` up to d_1885) scaled by sqrt(L). This is a
-      simplified demand-variability-based safety-stock approximation assuming independent
-      daily demand (it does not estimate forecast-error residuals).
-    - Reorder point equals expected lead-time demand plus safety stock (covering L).
-    - Periodic-review order-up-to target sums daily forecasts over the first
-      `lead_time_days + review_period_days` (L + R) plus safety stock.
-    - Recommended order quantity equals ceil(order-up-to target), assuming zero starting
-      on-hand inventory and zero open purchase orders because M5 lacks inventory-on-hand
-      and PO records. A real system computes max(0, order-up-to - Inventory Position).
+    - Safety stock uses pooled segment-level out-of-sample lead-time cumulative forecast
+      error standard deviation from folds < target_fold (if no prior folds exist, uses
+      target_fold in-sample-horizon error fallback only for standalone unit tests).
+    - Expected lead-time demand sums daily forecasts for the first `lead_time_days` (L).
+    - Order-up-to target sums daily forecasts for the first (L + R) days plus safety stock.
+    - Recommended order quantity assumes zero starting on-hand and zero open POs.
     """
     z_score = float(NormalDist().inv_cdf(config.service_level))
+    cal_df = val_preds_df[val_preds_df["fold"] < target_fold]
+    if cal_df.empty:
+        cal_df = val_preds_df[val_preds_df["fold"] == target_fold]
 
-    # Estimate historical daily demand std strictly from pre-validation history
-    recent_hist = train_df[
-        (train_df["d_num"] > TRAIN_END_DAY - config.history_lookback_days)
-        & (train_df["d_num"] <= TRAIN_END_DAY)
-    ]
-    hist_stats = (
-        recent_hist.groupby("id", observed=True)["sales"]
-        .agg(hist_mean_daily="mean", hist_std_daily="std")
-        .reset_index()
+    seg_err_df, pooled_std = estimate_oos_lead_time_error_std(
+        cal_df, forecast_col=forecast_col, lead_time_days=config.lead_time_days
     )
-    hist_stats["id"] = hist_stats["id"].astype(str)
-    hist_stats["hist_std_daily"] = hist_stats["hist_std_daily"].fillna(0.0)
 
-    ordered_fc = val_forecasts_df.sort_values(["id", "d_num"]).copy()
+    target_df = val_preds_df[val_preds_df["fold"] == target_fold].sort_values(["id", "d_num"]).copy()
     group_cols = ["id", "item_id", "cat_id", "store_id", "demand_level", "demand_pattern"]
 
     fc_summary = (
-        ordered_fc.groupby(group_cols, observed=True)[forecast_col]
-        .agg(
-            forecast_28d_total="sum",
-            forecast_mean_daily="mean",
-            horizon_days="count",
-        )
+        target_df.groupby(group_cols, observed=True)[forecast_col]
+        .agg(forecast_28d_total="sum", forecast_mean_daily="mean", horizon_days="count")
         .reset_index()
     )
 
     lt_demand = (
-        ordered_fc.groupby("id", observed=True)[forecast_col]
-        .apply(lambda s: s.iloc[: config.lead_time_days].sum())
+        target_df.groupby("id", observed=True)[forecast_col]
+        .apply(lambda s: float(s.iloc[: config.lead_time_days].sum()))
         .rename("expected_lead_time_demand")
         .reset_index()
     )
 
     protection_days = config.lead_time_days + config.review_period_days
-    protection_demand = (
-        ordered_fc.groupby("id", observed=True)[forecast_col]
-        .apply(lambda s: s.iloc[:protection_days].sum())
+    prot_demand = (
+        target_df.groupby("id", observed=True)[forecast_col]
+        .apply(lambda s: float(s.iloc[:protection_days].sum()))
         .rename("expected_protection_demand")
         .reset_index()
     )
 
-    fc_summary["id"] = fc_summary["id"].astype(str)
-    lt_demand["id"] = lt_demand["id"].astype(str)
-    protection_demand["id"] = protection_demand["id"].astype(str)
+    for df_part in (fc_summary, lt_demand, prot_demand):
+        df_part["id"] = df_part["id"].astype(str)
+    fc_summary["cat_id"] = fc_summary["cat_id"].astype(str)
+    fc_summary["demand_pattern"] = fc_summary["demand_pattern"].astype(str)
 
     inv = (
         fc_summary.merge(lt_demand, on="id", how="left")
-        .merge(protection_demand, on="id", how="left")
-        .merge(hist_stats, on="id", how="left")
+        .merge(prot_demand, on="id", how="left")
+        .merge(seg_err_df[["cat_id", "demand_pattern", "lt_error_std"]], on=["cat_id", "demand_pattern"], how="left")
     )
+    inv["lt_error_std"] = inv["lt_error_std"].fillna(pooled_std)
 
     inv["lead_time_days"] = config.lead_time_days
     inv["review_period_days"] = config.review_period_days
     inv["service_level"] = config.service_level
     inv["z_score"] = round(z_score, 4)
 
-    # Simplified demand-variability-based safety stock assuming independent daily demand
-    inv["safety_stock"] = z_score * inv["hist_std_daily"] * np.sqrt(config.lead_time_days)
+    inv["safety_stock"] = z_score * inv["lt_error_std"]
     inv["reorder_point"] = inv["expected_lead_time_demand"] + inv["safety_stock"]
 
-    # Periodic-review order-up-to target covering L + R days plus safety stock
     protection_horizon_demand = np.where(
         protection_days <= inv["horizon_days"],
         inv["expected_protection_demand"],
         inv["forecast_mean_daily"] * protection_days,
     )
-    order_up_to = protection_horizon_demand + inv["safety_stock"]
-
-    # Assumes zero starting on-hand inventory and zero open purchase orders
-    inv["recommended_order_qty"] = np.ceil(order_up_to).astype(int)
+    inv["order_up_to_level"] = protection_horizon_demand + inv["safety_stock"]
+    inv["recommended_order_qty"] = np.ceil(inv["order_up_to_level"]).astype(int)
 
     cols = [
         "id", "item_id", "cat_id", "store_id", "demand_level", "demand_pattern",
-        "forecast_28d_total", "forecast_mean_daily", "hist_std_daily",
+        "forecast_28d_total", "forecast_mean_daily", "lt_error_std",
         "lead_time_days", "review_period_days", "service_level", "z_score",
-        "expected_lead_time_demand", "safety_stock", "reorder_point", "recommended_order_qty",
+        "expected_lead_time_demand", "safety_stock", "reorder_point",
+        "order_up_to_level", "recommended_order_qty",
     ]
     return inv[cols].sort_values(["cat_id", "store_id", "id"]).reset_index(drop=True)
+
+
+def simulate_periodic_review_inventory(
+    val_preds_df: pd.DataFrame,
+    inv_df: pd.DataFrame,
+    target_fold: int = 3,
+    config: InventoryConfig = InventoryConfig(),
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Simulate a periodic-review (R, S) lost-sales inventory policy over target_fold.
+
+    Assumptions:
+    - Initial on-hand inventory at day 0 equals ceil(reorder_point).
+    - Every `review_period_days` (day 0, R, 2R, ...), if inventory_position < order_up_to_level,
+      an order of ceil(order_up_to_level - inventory_position) is placed and arrives after
+      `lead_time_days`.
+    - Unmet daily demand is treated as lost sales (on-hand floored at 0).
+    """
+    target_df = val_preds_df[val_preds_df["fold"] == target_fold].sort_values(["id", "d_num"]).copy()
+    target_df["id"] = target_df["id"].astype(str)
+    inv_lookup = inv_df.set_index("id")
+
+    sim_rows: List[dict] = []
+    for sid, grp in target_df.groupby("id", observed=True):
+        sid = str(sid)
+        policy = inv_lookup.loc[sid]
+        rop = float(policy["reorder_point"])
+        order_up_to = float(policy["order_up_to_level"])
+
+        demand_seq = grp["sales"].to_numpy(dtype=np.float64)
+        n_days = len(demand_seq)
+
+        on_hand = float(np.ceil(rop))
+        arrivals: Dict[int, float] = {}
+        on_hand_history = np.zeros(n_days, dtype=np.float64)
+        unmet_units = 0.0
+        stockout_days = 0
+        total_replenished = 0.0
+
+        for t in range(n_days):
+            if t in arrivals:
+                on_hand += arrivals.pop(t)
+
+            if t % config.review_period_days == 0:
+                in_transit = sum(arrivals.values())
+                inv_position = on_hand + in_transit
+                if inv_position < order_up_to:
+                    order_qty = float(np.ceil(order_up_to - inv_position))
+                    arrival_day = t + config.lead_time_days
+                    arrivals[arrival_day] = arrivals.get(arrival_day, 0.0) + order_qty
+                    total_replenished += order_qty
+
+            demand = float(demand_seq[t])
+            if demand > on_hand:
+                unmet_units += demand - on_hand
+                stockout_days += 1
+                on_hand = 0.0
+            else:
+                on_hand -= demand
+
+            on_hand_history[t] = on_hand
+
+        total_demand = float(demand_seq.sum())
+        fill_rate = 1.0 - (unmet_units / total_demand) if total_demand > 0 else 1.0
+        stockout_rate = stockout_days / n_days if n_days > 0 else 0.0
+
+        sim_rows.append(
+            {
+                "id": sid,
+                "cat_id": str(policy["cat_id"]),
+                "demand_pattern": str(policy["demand_pattern"]),
+                "demand_level": str(policy["demand_level"]),
+                "total_actual_demand": total_demand,
+                "avg_on_hand_inventory": float(on_hand_history.mean()),
+                "unmet_demand_units": unmet_units,
+                "total_replenishment_qty": total_replenished,
+                "stockout_days": stockout_days,
+                "stockout_rate": stockout_rate,
+                "fill_rate": fill_rate,
+                "cycle_service_level": 1.0 - stockout_rate,
+            }
+        )
+
+    sim_per_series = pd.DataFrame(sim_rows)
+    overall_summary = pd.DataFrame(
+        [
+            {
+                "Segment": "Overall",
+                "n_series": len(sim_per_series),
+                "stockout_rate": float(sim_per_series["stockout_rate"].mean()),
+                "avg_on_hand_inventory": float(sim_per_series["avg_on_hand_inventory"].mean()),
+                "total_unmet_demand_units": float(sim_per_series["unmet_demand_units"].sum()),
+                "total_replenishment_qty": float(sim_per_series["total_replenishment_qty"].sum()),
+                "mean_fill_rate": float(sim_per_series["fill_rate"].mean()),
+                "mean_cycle_service_level": float(sim_per_series["cycle_service_level"].mean()),
+            }
+        ]
+    )
+    by_pattern = (
+        sim_per_series.groupby("demand_pattern", observed=True)
+        .agg(
+            n_series=("id", "count"),
+            stockout_rate=("stockout_rate", "mean"),
+            avg_on_hand_inventory=("avg_on_hand_inventory", "mean"),
+            total_unmet_demand_units=("unmet_demand_units", "sum"),
+            total_replenishment_qty=("total_replenishment_qty", "sum"),
+            mean_fill_rate=("fill_rate", "mean"),
+            mean_cycle_service_level=("cycle_service_level", "mean"),
+        )
+        .reset_index()
+        .rename(columns={"demand_pattern": "Segment"})
+    )
+    sim_summary = pd.concat([overall_summary, by_pattern], ignore_index=True)
+    return sim_per_series, sim_summary
