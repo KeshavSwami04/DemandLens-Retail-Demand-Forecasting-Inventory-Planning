@@ -70,7 +70,7 @@ All EDA was conducted strictly on the pre-validation training window (`d_1` to `
   - `HOUSEHOLD`: **0.935** units/day, **64.81%** zero-sales rate.
   - `HOBBIES`: lowest mean demand (**0.816** units/day) and highest sparsity (**69.32%** zero-sales rate).
 - **Weekly seasonality**: Weekend demand is substantially higher (**1.469** on Saturday, **1.449** on Sunday) than mid-week (**1.087** on Tuesday, **1.092** on Wednesday).
-- **SNAP indicator**: Average daily sales are higher on state-active SNAP days (**1.327** vs **1.183** on non-SNAP days), especially in `FOODS`.
+- **SNAP indicator**: State-active SNAP days are **associated with** higher average daily sales (**1.327** vs **1.183** on non-SNAP days), particularly in `FOODS`. (Because SNAP dates are correlated with early-month calendar timing, this reflects an observational association rather than a proven causal effect.)
 
 ![Overall Sales Trend](figures/01_overall_sales_trend.png)
 ![Weekly Seasonality and Categories](figures/03_weekly_seasonality_and_categories.png)
@@ -123,17 +123,17 @@ Three models are trained and compared on the exact same 150 series:
 ## 10. Inventory Planning Methodology
 
 `src/inventory.py` translates the 28-day LightGBM forecasts into a configurable replenishment policy (default: `lead_time_days=7`, `review_period_days=7`, `service_level=0.95`, `z=1.6449`):
-- `Expected Lead-Time Demand = Forecast Mean Daily Sales * Lead Time`
-- `Safety Stock = z * Pre-Validation Daily Demand Std * sqrt(Lead Time)` (computed strictly from the 90 days prior to `d_1885` to avoid leakage)
+- `Expected Lead-Time Demand = sum of daily forecasts for the first L days` (days `1..lead_time_days` of the forecast horizon)
+- `Safety Stock = z * hist_std_daily * sqrt(L)` where `hist_std_daily` is the pre-validation 90-day daily demand standard deviation (strictly prior to `d_1885`). This is a simplified approximation for forecast uncertainty that assumes independent daily demand across the lead time.
 - `Reorder Point = Expected Lead-Time Demand + Safety Stock`
-- `Recommended Order Quantity = ceil(Forecast Mean Daily Sales * Review Period + Safety Stock)`
+- `Recommended Order Quantity = ceil(sum of daily forecasts over the review period + Safety Stock)`
 
-Outputs are saved to `results/inventory_recommendations.csv`. Because M5 does not include actual on-hand inventory, supplier lead times, or stockout logs, this is a simulated decision-support layer rather than a measured inventory optimization experiment.
+Outputs are saved to `results/inventory_recommendations.csv`. Because M5 does not include actual on-hand inventory, outstanding purchase orders, supplier lead times, or stockout logs, `recommended_order_qty` assumes **zero starting inventory and zero open purchase orders**. In a real retail system, net replenishment would be computed using **Inventory Position** (`On-Hand + On-Order - Backorders`), ordering `max(0, Order-Up-To Level - Inventory Position)` when Inventory Position drops to or below the Reorder Point.
 
 ## 11. Key Findings
 
 1. **Both Moving Average and LightGBM beat Seasonal Naive** by ~10–13% on WAPE and ~22–24% on RMSSE because repeating a single week (`d_1879..d_1885`) amplifies recent noise on sparse SKUs.
-2. **Global L2 LightGBM excels on smooth, higher-volume demand** (`Smooth` series, `High` demand, `HOUSEHOLD`), where weekly seasonality, SNAP, and rolling momentum are informative.
+2. **Global L2 LightGBM excels on smooth, higher-volume demand** (`Smooth` series, `High` demand, `HOUSEHOLD`), where rolling momentum and predictive calendar/SNAP associations are informative. Note that feature importance reflects predictive utility in tree splits, not causal impact or measured price elasticity.
 3. **Why Moving Average edges out LightGBM on aggregate WAPE**: 76% of the representative subset is intermittent. Under L2 loss and 28-step recursive forecasting, LightGBM produces small positive predictions on zero-heavy days, which lowers squared error (RMSE) but increases absolute percentage error (WAPE) relative to a flat 28-day mean.
 
 ## 12. Limitations

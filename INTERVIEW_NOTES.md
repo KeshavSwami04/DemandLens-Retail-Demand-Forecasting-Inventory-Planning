@@ -34,9 +34,9 @@ Overall, LightGBM achieved the lowest **RMSE** (`1.9444` vs `1.9653` for Moving 
   - Without `.shift(1)`, the rolling window ending at day `t` would include `sales[t]`—the very target we are trying to predict! That would cause severe target leakage and artificially inflate offline accuracy.
 - **How calendar and price features help**:
   - `wday`, `is_weekend`: Capture the ~35% weekend lift.
-  - `snap_active`: State-matched SNAP benefit indicator; SNAP days average `1.327` units/day vs `1.183` on non-SNAP days.
-  - `has_event`, `event_type_1`: Flag holidays/special events that shift shopping behavior.
-  - `sell_price`, `price_change_1w`, `price_rel_hist`: Capture price elasticity and promotions without using future prices (`price_rel_hist` uses a causal expanding mean up to day `t`).
+  - `snap_active`: State-matched SNAP benefit indicator; SNAP days are associated with higher average sales (`1.327` vs `1.183` on non-SNAP days), though this observational correlation reflects both SNAP timing and early-month payday cycles rather than an isolated causal effect.
+  - `has_event`, `event_type_1`: Flag holidays/special events associated with shifts in shopping patterns.
+  - `sell_price`, `price_change_1w`, `price_rel_hist`: Capture predictive associations between price levels/changes and observed sales (without implying causal price elasticity, since M5 lacks exogenous price experiments or promotion flags).
 
 ---
 
@@ -44,8 +44,8 @@ Overall, LightGBM achieved the lowest **RMSE** (`1.9444` vs `1.9653` for Moving 
 
 - **How LightGBM works**: LightGBM (Light Gradient Boosting Machine) is a gradient boosted decision tree (GBDT) framework. It builds an ensemble of decision trees sequentially, where each new tree fits the negative gradient (residuals, for L2 regression) of the loss function from the previous trees. It uses histogram-based splitting and leaf-wise tree growth (`num_leaves=31`), making it fast and memory-efficient on ~220k+ rows.
 - **Why a global forecasting model was selected**:
-  - Instead of fitting 150 separate local models (which overfit on short or sparse histories), one global model learns shared patterns across all 150 series: weekday effects, SNAP responses, price sensitivity, and how rolling averages map to next-day demand.
-- **How it handles nonlinear relationships**: Decision trees naturally model nonlinear interactions (e.g., `snap_active == 1` having a larger effect when `cat_id == FOODS` and `rolling_mean_28` is high) without manual interaction terms.
+  - Instead of fitting 150 separate local models (which overfit on short or sparse histories), one global model learns shared predictive patterns across all 150 series: weekday associations, SNAP-day patterns, price-level associations, and how rolling averages map to next-day demand.
+- **How it handles nonlinear relationships**: Decision trees naturally model nonlinear interactions (e.g., `snap_active == 1` being associated with different sales levels when `cat_id == FOODS` and `rolling_mean_28` is high) without manual interaction terms. Note that tree split-gain importance measures predictive contribution, not causal effect.
 - **Important hyperparameters used**:
   - `objective="regression"` (L2 loss, directly minimizes RMSE).
   - `n_estimators=400`, `learning_rate=0.05` (moderate learning rate with enough trees to converge without overfitting).
@@ -81,9 +81,11 @@ Overall, LightGBM achieved the lowest **RMSE** (`1.9444` vs `1.9653` for Moving 
 ## 7. Inventory Planning
 
 - **Lead time ($L$)**: Days between placing a replenishment order and receiving it (configured default: `7` days).
+- **Expected lead-time demand**: Sum of daily forecasts over the first $L$ days of the forecast horizon ($\sum_{t=1}^{L} \hat{y}_t$).
 - **Service level & $z$-score**: Target probability of not stocking out during lead time (default: `95%`, $z = 1.6449$).
-- **Safety stock**: Buffer inventory protecting against demand/forecast uncertainty over lead time: $\text{SS} = z \cdot \sigma_{\text{daily}} \cdot \sqrt{L}$.
-- **Reorder point**: Inventory threshold triggering an order: $\text{ROP} = (\hat{\mu}_{\text{daily}} \cdot L) + \text{SS}$.
+- **Safety stock**: Buffer inventory protecting against demand uncertainty over lead time: $\text{SS} = z \cdot \sigma_{\text{daily}} \cdot \sqrt{L}$, where $\sigma_{\text{daily}}$ is the pre-validation 90-day daily demand standard deviation (`hist_std_daily`). This is a simplified approximation for forecast error uncertainty and assumes independent daily demand across the lead time.
+- **Reorder point**: Inventory threshold triggering an order: $\text{ROP} = \sum_{t=1}^{L} \hat{y}_t + \text{SS}$.
+- **Recommended order quantity & Inventory Position**: Computed as $\lceil \sum_{t=1}^{R} \hat{y}_t + \text{SS} \rceil$ assuming **zero starting on-hand inventory and zero open purchase orders** (since M5 lacks inventory-on-hand and PO data). In a real system, net replenishment uses **Inventory Position** ($\text{IP} = \text{On-Hand} + \text{On-Order} - \text{Backorders}$), ordering $\max(0, \text{Order-Up-To} - \text{IP})$ when $\text{IP} \le \text{ROP}$.
 - **Underforecasting vs. overforecasting**: Underforecasting reduces ROP/order quantity and risks stockouts; overforecasting inflates safety stock and holding/spoilage costs.
 
 ---
