@@ -129,14 +129,15 @@ For every fold:
 | LightGBM (L2) | 0.8394 | 0.9551 | -0.1212 | **1.8162** | 0.7229 | **0.7971** |
 | LightGBM (Tweedie) | 0.8514 | 0.9688 | -0.1697 | 1.8483 | 0.7154 | 0.8013 |
 
-### Statistical Comparison & Fold Ranking Stability (`results/statistical_comparisons.csv`, `results/fold_ranking_stability.csv`)
-To avoid treating temporally correlated daily observations as independent, paired **Wilcoxon signed-rank tests** and **95% bootstrap CIs** (`n_boot=2000`) are run on **series-level 3-fold mean errors (`n = 1,500`)**:
-- `LightGBM (Tweedie)` vs. `LightGBM (L2)` (RMSSE): mean difference `-0.0075` (`95% CI [-0.0116, -0.0035]`, Cohen's $d_z = -0.092$, $p = 5.42 \times 10^{-7}$).
-- `Croston SBA` vs. `Croston` (RMSSE): mean difference `-0.0037` (`95% CI [-0.0042, -0.0033]`, $d_z = -0.410$, $p = 4.60 \times 10^{-67}$).
-- `LightGBM (L2)` vs. `Moving Average` (unweighted RMSSE): mean difference `+0.0256` (`95% CI [0.0210, 0.0303]`, $d_z = +0.284$, $p = 1.46 \times 10^{-13}$)—confirming that Moving Average's unweighted advantage is consistent across SKUs even though LightGBM (L2) ranks #1 on `RMSE` (mean rank `1.33`) and `Sampled Dollar-Weighted RMSSE` (mean rank `1.33`).
+### Statistical Comparison & Fold Ranking Stability (`results/v2_1500/statistical_comparisons.csv`, `results/v2_1500/fold_ranking_stability.csv`)
+To respect cross-store item dependence and repeated-fold correlation, pairwise comparisons are kept paired within each `(id, fold)` (`4,500` pairs) and aggregated/resampled by **`item_id` cluster (`N = 1,188` clusters)** using a paired cluster bootstrap (`n_boot=2000`), paired Wilcoxon signed-rank tests, Cohen's $d_z$, and **Holm–Bonferroni** multiple-comparison adjustment:
+- `LightGBM (Tweedie)` vs. `LightGBM (L2)` (RMSSE): mean difference `-0.0075` (`95% CI [-0.0124, -0.0028]`, $d_z = -0.093$, Holm $p = 1.14 \times 10^{-4}$, significant, small effect size).
+- `LightGBM (Tweedie)` vs. `LightGBM (L2)` (MAE): mean difference `+0.0137` (`95% CI [0.0036, 0.0260]`, $d_z = +0.080$, Holm $p = 0.2627$, **not significant** after cluster-level testing).
+- `Croston SBA` vs. `Croston` (RMSSE): mean difference `-0.0037` (`95% CI [-0.0043, -0.0032]`, $d_z = -0.424$, Holm $p = 7.39 \times 10^{-58}$, significant).
+- `LightGBM (L2)` vs. `Moving Average` (unweighted RMSSE): mean difference `+0.0256` (`95% CI [0.0209, 0.0306]`, $d_z = +0.298$, Holm $p = 3.50 \times 10^{-12}$, significant)—confirming Moving Average's unweighted advantage across sparse SKUs, even though LightGBM (L2) ranks #1 on `RMSE` (`1.33`) and `Sampled Dollar-Weighted RMSSE` (`1.33`).
 
-### Empirical Asymmetric Prediction Intervals (`results/prediction_intervals_*.csv`)
-Asymmetric lower/upper residual quantiles (`r = y - y_hat`) are calibrated strictly on **Folds 1–2 (`84,000` observations)** with hierarchical fallback `(cat_id, demand_pattern, horizon_bucket) -> (demand_pattern, horizon_bucket) -> (horizon_bucket) -> overall`, clamped to non-negative bounds, and evaluated on **Fold 3 (`42,000` observations)**:
+### Empirical Asymmetric Prediction Intervals (`results/v2_1500/prediction_intervals_*.csv`)
+Asymmetric lower/upper residual quantiles (`r = y - y_hat`) are calibrated strictly on **Folds 1–2 (`84,000` observations)** with hierarchical fallback `(cat_id, demand_pattern, demand_level, horizon_bucket) -> (demand_pattern, demand_level, horizon_bucket) -> (cat_id, demand_pattern, horizon_bucket) -> (demand_level, horizon_bucket) -> (horizon_bucket) -> overall`, clamped to non-negative bounds, and evaluated on **Fold 3 (`42,000` observations)**:
 
 | Model | Nominal | Empirical Coverage | Mean Width | Interval Score |
 |---|---:|---:|---:|---:|
@@ -147,7 +148,7 @@ Asymmetric lower/upper residual quantiles (`r = y - y_hat`) are calibrated stric
 | LightGBM (Tweedie) | 90% | 89.56% | 3.122 | 6.252 |
 | LightGBM (Tweedie) | 95% | 94.90% | 4.159 | 7.968 |
 
-*Calibration limitation*: These are empirically calibrated intervals without formal conformal coverage guarantees due to temporal dependence and limited calibration folds (2 prior folds). Segment analysis shows `Low`-demand SKUs are over-covered (`96.84%` at 90% nominal for Tweedie) while `High`-demand SKUs are under-covered (`81.46%`), because residual quantiles are pooled across demand levels.
+Adding `demand_level` to the calibration hierarchy substantially improves segment calibration (90% Tweedie): `High`-demand coverage improves from `81.46%` (score `12.56`) to **`89.74%`** (score **`10.83`**), while `Low`-demand intervals tighten from width `1.84` (`96.84%`) to **`1.36`** (`87.54%`). These remain empirically calibrated intervals without formal conformal guarantees due to temporal dependence and limited calibration folds.
 
 ### Segment-Level Findings
 - **Smooth vs. Intermittent (`results/metrics_by_pattern.csv`)**:
@@ -166,32 +167,20 @@ Asymmetric lower/upper residual quantiles (`r = y - y_hat`) are calibrated stric
 
 ## 9. Inventory Policy and Simulation (`src/inventory.py`)
 
-`src/inventory.py` calibrates safety stock strictly from **out-of-sample lead-time cumulative forecast errors** (`e_LT = sum_{t=1..L} (actual_t - pred_t)`) in prior folds (`Folds 1–2`), pooled by `(cat_id, demand_pattern)` segment (never using target-fold actuals):
-- **Normal Approximation (`normal`)**: `Safety Stock = max(0, z * std(e_LT))`. Assumes symmetric, normally distributed lead-time forecast errors; can over-buffer on right-skewed intermittent SKUs when rare spikes inflate `std(e_LT)`.
-- **Empirical Upper-Quantile (`empirical`, default)**: `Safety Stock = max(0, quantile_{service_level}(e_LT))`, clamped at `>= 0.0`. Non-parametric and robust to zero-inflation/skewness, though sensitive to tail sample size at extreme quantiles (`98%`).
-- `Expected Lead-Time Demand` = sum of daily forecasts over the first `L = 7` days.
-- `Reorder Point = Expected Lead-Time Demand + Safety Stock`.
-- `Order-Up-To Target = sum of daily forecasts over the first (L + R = 14) days + Safety Stock`.
+`src/inventory.py` calibrates safety stock strictly from **out-of-sample cumulative forecast errors** in prior folds (`Folds 1–2`), pooled by `(cat_id, demand_pattern)` with hierarchical fallback within the **exact same horizon** (never substituting `L` for `L + R` or touching target-fold actuals):
+- **Lead-Time Safety Stock (`L = 7` days)**: Calibrated on `e_L = sum_{t=1..L} (actual_t - pred_t)` -> `Reorder Point = Expected Lead-Time Demand + Lead-Time Safety Stock`.
+- **Protection-Period Safety Stock (`L + R = 14` days)**: Calibrated separately on `e_{L+R} = sum_{t=1..L+R} (actual_t - pred_t)` -> `Order-Up-To Target = Expected Protection-Period Demand + Protection-Period Safety Stock`.
+- **Newsvendor Critical Fractile**: `cf = c_u / (c_u + c_o)` (`c_u = stockout_penalty_per_unit`, `c_o = holding_cost_per_unit_day * review_period_days`), applied to the **`L + R` protection-period** error distribution for `order_up_to_level`.
 
-### Fold 3 Periodic-Review Policy Comparison (`results/inventory_policy_comparison.csv`)
-Assumptions: `L = 7`, `R = 7`, initial on-hand = `ceil(Reorder Point)`, lost-sales treatment for unmet demand. These are **simulated** historical-demand results, not measured real-world savings.
+### Corrected Fold 3 Policy Comparison (`results/v2_1500/inventory_cost_sensitivity.csv`, Baseline `h=\$0.02/day`, `c_u=\$1.00`, `K=\$2.00`, `cf=0.8772`)
+Assumptions: `L = 7`, `R = 7`, initial on-hand = `ceil(Reorder Point)`, lost-sales treatment for unmet demand. All results are **simulated** historical-demand outcomes.
 
-| Forecast Model | Safety Method | Service Level | Mean SS | Stockout Rate | Mean Fill Rate | Unmet Demand | Avg On-Hand |
-|---|---|---:|---:|---:|---:|---:|---:|
-| LightGBM (L2) | normal | 0.90 | 6.81 | 1.26% | 98.00% | 1,962 | 12.80 |
-| LightGBM (L2) | normal | 0.95 | 8.73 | 0.91% | 98.62% | 1,561 | 14.62 |
-| LightGBM (L2) | normal | 0.98 | 10.91 | 0.67% | 99.02% | 1,249 | 16.76 |
-| LightGBM (L2) | empirical | 0.90 | 3.68 | 2.44% | 95.81% | 3,143 | 9.86 |
-| LightGBM (L2) | empirical | 0.95 | 5.84 | 1.51% | 97.53% | 2,239 | 11.83 |
-| LightGBM (L2) | empirical | 0.98 | 10.61 | 0.75% | 98.81% | 1,282 | 16.47 |
-| LightGBM (Tweedie) | normal | 0.90 | 6.99 | 1.13% | 98.22% | 2,092 | 13.02 |
-| LightGBM (Tweedie) | normal | 0.95 | 8.97 | 0.79% | 98.82% | 1,705 | 14.94 |
-| LightGBM (Tweedie) | normal | 0.98 | 11.20 | 0.58% | 99.17% | 1,413 | 17.10 |
-| LightGBM (Tweedie) | empirical | 0.90 | 3.74 | 2.21% | 96.29% | 3,214 | 9.96 |
-| LightGBM (Tweedie) | empirical | 0.95 | 5.55 | 1.50% | 97.61% | 2,478 | 11.64 |
-| LightGBM (Tweedie) | empirical | 0.98 | 10.41 | 0.72% | 98.90% | 1,530 | 16.34 |
-
-**Key policy trade-off**: At `90%` and `95%`, the empirical quantile achieves high fill rates (`95.8%–97.6%`) with ~20% lower average on-hand inventory than the normal approximation, because retail forecast errors are right-skewed rather than Gaussian. At `98%`, both methods converge as the empirical quantile captures heavy right-tail spikes. Between models, `LightGBM (Tweedie)` yields slightly higher fill rates and lower stockout rates, while `LightGBM (L2)` yields fewer total unmet units on high-volume SKUs.
+| Forecast Model | Policy | Mean LT SS (`L`) | Mean Prot SS (`L+R`) | Avg On-Hand | Fill Rate | Total Simulated Cost |
+|---|---|---:|---:|---:|---:|---:|
+| LightGBM (L2) | Fixed SL 95% (Empirical) | 5.84 | 8.69 | 13.89 | 98.52% | \$23,505.28 |
+| LightGBM (L2) | Newsvendor Cost-Based | 3.22 | 4.64 | 10.39 | 96.39% | \$21,758.38 |
+| LightGBM (Tweedie) | Fixed SL 95% (Empirical) | 5.55 | 9.10 | 14.20 | 98.64% | \$23,945.22 |
+| LightGBM (Tweedie) | Newsvendor Cost-Based | 3.15 | 4.69 | 10.48 | 96.80% | \$21,941.18 |
 
 ### Newsvendor Cost Optimization & Lead-Time Robustness (`results/inventory_cost_sensitivity.csv`, `results/inventory_lead_time_robustness.csv`)
 In addition to fixed-service-level policies, `src/inventory.py` implements a **newsvendor critical-fractile policy** (`cf = c_u / (c_u + c_o)`, where `c_u = stockout_penalty_per_unit` and `c_o = holding_cost_per_unit_day * review_period_days`, with `fixed_order_cost` accrued once per positive replenishment order):

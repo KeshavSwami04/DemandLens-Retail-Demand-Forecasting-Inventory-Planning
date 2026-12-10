@@ -148,9 +148,10 @@ def evaluate_rolling_backtest(
             fold_rows.append({"Fold": fold_id, "Train_End_Day": train_end_day, "Model": model_name, **m})
 
             # Per-series metrics for this fold
-            s_eval = f_df.groupby(
-                ["id", "cat_id", "store_id", "demand_level", "demand_pattern"], observed=True
-            ).apply(
+            grp_cols = ["id", "cat_id", "store_id", "demand_level", "demand_pattern"]
+            if "item_id" in f_df.columns:
+                grp_cols.insert(1, "item_id")
+            s_eval = f_df.groupby(grp_cols, observed=True).apply(
                 lambda g: pd.Series(
                     {
                         "actual_sum": float(g["sales"].sum()),
@@ -253,6 +254,20 @@ def compute_fold_ranking_stability(fold_df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(summary_rows).sort_values("Sampled_Dollar_Weighted_RMSSE_mean_rank").reset_index(drop=True)
 
 
+def holm_bonferroni_adjust(p_values: Sequence[float]) -> np.ndarray:
+    """Apply step-down Holm-Bonferroni multiple-comparison p-value adjustment."""
+    p = np.asarray(p_values, dtype=np.float64)
+    m = len(p)
+    if m == 0:
+        return p
+    order = np.argsort(p)
+    sorted_p = p[order]
+    adj_sorted = np.minimum(1.0, np.maximum.accumulate((m - np.arange(m)) * sorted_p))
+    adj = np.empty(m, dtype=np.float64)
+    adj[order] = adj_sorted
+    return adj
+
+
 def compute_paired_statistical_tests(
     per_series_df: pd.DataFrame,
     model_pairs: Sequence[Tuple[str, str]] = (
@@ -261,27 +276,27 @@ def compute_paired_statistical_tests(
         ("LightGBM (Tweedie)", "Moving Average"),
         ("Croston SBA", "Croston"),
     ),
+    cluster_col: str = "item_id",
     n_boot: int = 2000,
     seed: int = 42,
+    alpha: float = 0.05,
 ) -> pd.DataFrame:
-    """Run paired Wilcoxon signed-rank tests on series-level mean errors across folds.
+    """Run cluster-aware paired Wilcoxon tests and cluster-bootstrap CIs with Holm correction.
 
-    Aggregates per-series errors across folds first (one observation per series) so
-    temporally correlated daily observations are not treated as independent samples.
+    Keeps comparisons paired within each (id, fold), then aggregates to `cluster_col`
+    (item_id across stores) and resamples item clusters with replacement so cross-store
+    and repeated-fold dependencies are respected.
     """
     ps = per_series_df.copy()
     ps["MAE"] = ps["abs_err_sum"] / 28.0
-    series_means = (
-        ps.groupby(["Model", "id"], observed=True)[["RMSSE", "MAE"]]
-        .mean()
-        .reset_index()
-    )
+    if cluster_col not in ps.columns:
+        ps[cluster_col] = ps["id"]
 
     rng = np.random.default_rng(seed)
     rows: List[dict] = []
 
     for metric in ("RMSSE", "MAE"):
-        piv = series_means.pivot(index="id", columns="Model", values=metric)
+        piv = ps.pivot(index=[cluster_col, "id", "Fold"], columns="Model", values=metric)
         for model_a, model_b in model_pairs:
             if model_a not in piv.columns or model_b not in piv.columns:
                 continue
@@ -289,23 +304,37 @@ def compute_paired_statistical_tests(
             if len(pair) < 2:
                 continue
 
-            diff = (pair[model_a] - pair[model_b]).to_numpy(dtype=np.float64)
-            mean_diff = float(np.mean(diff))
-            median_diff = float(np.median(diff))
-            std_diff = float(np.std(diff, ddof=1))
-            cohens_dz = mean_diff / std_diff if std_diff > 0 else 0.0
+            pair_df = pd.DataFrame(
+                {
+                    "cluster": pair.index.get_level_values(0).astype(str),
+                    "diff": (pair[model_a] - pair[model_b]).to_numpy(dtype=np.float64),
+                }
+            )
+            cluster_stats = pair_df.groupby("cluster", sort=True)["diff"].agg(["sum", "count", "mean"])
+            n_clusters = len(cluster_stats)
+            if n_clusters < 2:
+                continue
 
-            if np.allclose(diff, 0.0):
+            c_means = cluster_stats["mean"].to_numpy(dtype=np.float64)
+            c_sums = cluster_stats["sum"].to_numpy(dtype=np.float64)
+            c_counts = cluster_stats["count"].to_numpy(dtype=np.float64)
+
+            mean_diff = float(pair_df["diff"].mean())
+            median_diff = float(np.median(c_means))
+            std_c = float(np.std(c_means, ddof=1))
+            cohens_dz = float(np.mean(c_means) / std_c) if std_c > 0 else 0.0
+
+            if np.allclose(c_means, 0.0):
                 p_val = 1.0
             else:
-                _, p_val = stats.wilcoxon(diff, alternative="two-sided", zero_method="wilcox")
+                _, p_val = stats.wilcoxon(c_means, alternative="two-sided", zero_method="wilcox")
                 p_val = float(p_val)
 
             boot_means = np.empty(n_boot, dtype=np.float64)
-            n_obs = len(diff)
             for b in range(n_boot):
-                idx = rng.integers(0, n_obs, size=n_obs)
-                boot_means[b] = np.mean(diff[idx])
+                idx = rng.integers(0, n_clusters, size=n_clusters)
+                total_cnt = np.sum(c_counts[idx])
+                boot_means[b] = np.sum(c_sums[idx]) / total_cnt if total_cnt > 0 else 0.0
             ci_low, ci_high = np.quantile(boot_means, [0.025, 0.975])
 
             rows.append(
@@ -313,14 +342,19 @@ def compute_paired_statistical_tests(
                     "Metric": metric,
                     "Model_A": model_a,
                     "Model_B": model_b,
-                    "N_Series": int(n_obs),
+                    "N_Clusters": int(n_clusters),
+                    "N_Series_Fold_Pairs": int(len(pair_df)),
                     "Mean_Diff_A_minus_B": mean_diff,
-                    "Median_Diff_A_minus_B": median_diff,
+                    "Median_Cluster_Diff": median_diff,
                     "CI_95_Low": float(ci_low),
                     "CI_95_High": float(ci_high),
-                    "Cohens_dz": float(cohens_dz),
+                    "Cohens_dz": cohens_dz,
                     "Wilcoxon_p_value": p_val,
                 }
             )
 
-    return pd.DataFrame(rows)
+    out_df = pd.DataFrame(rows)
+    if not out_df.empty:
+        out_df["Holm_Adjusted_p_value"] = holm_bonferroni_adjust(out_df["Wilcoxon_p_value"].to_numpy())
+        out_df["Significant_Holm_05"] = out_df["Holm_Adjusted_p_value"] < alpha
+    return out_df

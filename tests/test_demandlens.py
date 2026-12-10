@@ -14,6 +14,7 @@ from src.evaluation import (
     compute_paired_statistical_tests,
     compute_pre_origin_dollar_weights,
     compute_series_rmsse_denominators,
+    holm_bonferroni_adjust,
 )
 from src.feature_engineering import (
     CATEGORICAL_FEATURES,
@@ -30,7 +31,7 @@ from src.forecasting import (
 from src.inventory import (
     InventoryConfig,
     compute_newsvendor_critical_fractile,
-    estimate_oos_lead_time_error_stats,
+    estimate_oos_horizon_error_stats,
     generate_inventory_recommendations,
     run_inventory_policy_comparison,
     run_lead_time_robustness,
@@ -182,7 +183,7 @@ class TestDemandLens(unittest.TestCase):
         row = inv.iloc[0]
         # Fold 3 first 7 days = 7 * 2.0 = 14.0; days 8..14 = 7 * 4.0 = 28.0 -> L+R = 42.0
         self.assertAlmostEqual(row["expected_lead_time_demand"], 14.0, places=5)
-        self.assertEqual(row["recommended_order_qty"], math.ceil(42.0 + row["safety_stock"]))
+        self.assertEqual(row["recommended_order_qty"], math.ceil(42.0 + row["protection_safety_stock"]))
 
         sim_ps, sim_sum = simulate_periodic_review_inventory(df, inv, target_fold=3, config=cfg)
         self.assertEqual(len(sim_ps), 1)
@@ -273,9 +274,10 @@ class TestDemandLens(unittest.TestCase):
         target_f2["d_num"] = target_f2["d_num"] + 7
         both = pd.concat([cal_neg, target_f2], ignore_index=True)
 
-        cfg_emp = InventoryConfig(lead_time_days=7, review_period_days=7, service_level=0.95, safety_stock_method="empirical")
+        cfg_emp = InventoryConfig(lead_time_days=3, review_period_days=4, service_level=0.95, safety_stock_method="empirical")
         inv_emp = generate_inventory_recommendations(both, "pred_lgbm_tweedie", target_fold=2, config=cfg_emp)
-        self.assertTrue((inv_emp["safety_stock"] == 0.0).all())
+        self.assertTrue((inv_emp["lead_time_safety_stock"] == 0.0).all())
+        self.assertTrue((inv_emp["protection_safety_stock"] == 0.0).all())
 
         # Must raise if no prior folds (< target_fold) exist
         with self.assertRaises(ValueError):
@@ -430,7 +432,88 @@ class TestDemandLens(unittest.TestCase):
         )
         st = compute_paired_statistical_tests(ps_df, model_pairs=(("A", "B"),), n_boot=100)
         self.assertTrue((st["Wilcoxon_p_value"] == 1.0).all())
+        self.assertTrue((st["Holm_Adjusted_p_value"] == 1.0).all())
+        self.assertFalse(st["Significant_Holm_05"].any())
         self.assertTrue((st["Mean_Diff_A_minus_B"] == 0.0).all())
+
+    def test_distinct_lead_time_and_protection_period_safety_stock(self) -> None:
+        rows = []
+        for fold in (1, 2, 3):
+            for sid in ("S_1", "S_2"):
+                for d in range(1, 29):
+                    rows.append(
+                        {
+                            "fold": fold,
+                            "id": sid,
+                            "item_id": "ITEM_1",
+                            "cat_id": "FOODS",
+                            "store_id": "CA_1",
+                            "demand_level": "Medium",
+                            "demand_pattern": "Smooth",
+                            "d_num": (fold - 1) * 28 + d,
+                            "sales": 2.0 if d <= 7 else (5.0 if sid == "S_1" else 4.0),
+                            "pred_lgbm_tweedie": 2.0,
+                        }
+                    )
+        df = pd.DataFrame(rows)
+        for method in ("empirical", "normal", "newsvendor"):
+            cfg = InventoryConfig(lead_time_days=7, review_period_days=7, service_level=0.95, safety_stock_method=method)
+            inv = generate_inventory_recommendations(df, "pred_lgbm_tweedie", target_fold=3, config=cfg)
+            self.assertAlmostEqual(inv.iloc[0]["lead_time_safety_stock"], 0.0, places=5)
+            self.assertGreater(inv.iloc[0]["protection_safety_stock"], 5.0)
+
+        short_df = df[df["d_num"] <= 10]
+        with self.assertRaises(ValueError):
+            estimate_oos_horizon_error_stats(short_df, "pred_lgbm_tweedie", horizon_days=14, quantile_level=0.95)
+
+    def test_holm_bonferroni_and_cluster_bootstrap(self) -> None:
+        adj = holm_bonferroni_adjust([0.001, 0.04, 0.03])
+        np.testing.assert_allclose(adj, [0.003, 0.06, 0.06], rtol=1e-6)
+
+        ps_rows = []
+        for item_idx in range(12):
+            for store in ("CA_1", "TX_1"):
+                sid = f"I{item_idx}_{store}"
+                for fold in (1, 2):
+                    ps_rows.append({"id": sid, "item_id": f"I{item_idx}", "Model": "A", "Fold": fold, "RMSSE": 0.6 + 0.01 * item_idx, "abs_err_sum": 14.0})
+                    ps_rows.append({"id": sid, "item_id": f"I{item_idx}", "Model": "B", "Fold": fold, "RMSSE": 0.8 + 0.01 * item_idx, "abs_err_sum": 20.0})
+        ps_df = pd.DataFrame(ps_rows)
+        r1 = compute_paired_statistical_tests(ps_df, model_pairs=(("A", "B"),), n_boot=200, seed=42)
+        r2 = compute_paired_statistical_tests(ps_df, model_pairs=(("A", "B"),), n_boot=200, seed=42)
+        self.assertEqual(r1.iloc[0]["N_Clusters"], 12)
+        self.assertEqual(r1.iloc[0]["N_Series_Fold_Pairs"], 48)
+        self.assertAlmostEqual(r1.iloc[0]["CI_95_Low"], r2.iloc[0]["CI_95_Low"], places=8)
+        self.assertAlmostEqual(r1.iloc[0]["CI_95_High"], r2.iloc[0]["CI_95_High"], places=8)
+
+        one_cluster = ps_df[ps_df["item_id"] == "I0"]
+        r_empty = compute_paired_statistical_tests(one_cluster, model_pairs=(("A", "B"),), n_boot=50)
+        self.assertTrue(r_empty.empty)
+
+    def test_pi_segment_demand_level_and_fallback(self) -> None:
+        rows = []
+        for lvl, res_hi in [("Low", 0.5), ("High", 10.0)]:
+            for i in range(40):
+                rows.append(
+                    {
+                        "fold": 1,
+                        "train_end_day": 10,
+                        "d_num": 11 + (i % 7),
+                        "id": f"{lvl}_{i % 4}",
+                        "cat_id": "FOODS",
+                        "demand_pattern": "Smooth",
+                        "demand_level": lvl,
+                        "pred_lgbm_tweedie": 2.0,
+                        "sales": 2.0 + (res_hi if i % 2 == 0 else 0.0),
+                    }
+                )
+        cal = pd.DataFrame(rows)
+        _, lookup = calibrate_asymmetric_residual_quantiles(cal, "pred_lgbm_tweedie", nominal_level=0.90, min_obs=30)
+        tgt = cal.iloc[[0, 40]].copy()
+        tgt["fold"] = 3
+        pi_df = apply_prediction_intervals(tgt, lookup, "pred_lgbm_tweedie")
+        low_w = pi_df[pi_df["demand_level"] == "Low"]["pi_width"].iloc[0]
+        high_w = pi_df[pi_df["demand_level"] == "High"]["pi_width"].iloc[0]
+        self.assertGreater(high_w, low_w)
 
 
 if __name__ == "__main__":

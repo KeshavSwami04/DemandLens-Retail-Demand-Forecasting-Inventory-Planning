@@ -28,11 +28,13 @@ def calibrate_asymmetric_residual_quantiles(
 ) -> Tuple[pd.DataFrame, Dict[tuple, Tuple[float, float, int]]]:
     """Calibrate asymmetric lower/upper residual quantiles strictly from prior folds.
 
-    Uses hierarchical fallback:
-      1. (cat_id, demand_pattern, horizon_bucket)
-      2. (demand_pattern, horizon_bucket)
-      3. (horizon_bucket,)
-      4. Overall pooled residuals
+    Uses hierarchical fallback incorporating demand_level, demand_pattern, cat_id, and horizon:
+      1. (cat_id, demand_pattern, demand_level, horizon_bucket)
+      2. (demand_pattern, demand_level, horizon_bucket)
+      3. (cat_id, demand_pattern, horizon_bucket)
+      4. (demand_level, horizon_bucket)
+      5. (horizon_bucket,)
+      6. Overall pooled residuals
     """
     alpha = 1.0 - nominal_level
     q_low = alpha / 2.0
@@ -43,6 +45,7 @@ def calibrate_asymmetric_residual_quantiles(
     cal["residual"] = cal["sales"].astype(np.float64) - cal[forecast_col].astype(np.float64)
     cal["cat_id"] = cal["cat_id"].astype(str)
     cal["demand_pattern"] = cal["demand_pattern"].astype(str)
+    cal["demand_level"] = cal["demand_level"].astype(str)
 
     overall_res = cal["residual"].to_numpy()
     overall_pair = (
@@ -55,8 +58,10 @@ def calibrate_asymmetric_residual_quantiles(
 
     for key_cols in (
         ["horizon_bucket"],
-        ["demand_pattern", "horizon_bucket"],
+        ["demand_level", "horizon_bucket"],
         ["cat_id", "demand_pattern", "horizon_bucket"],
+        ["demand_pattern", "demand_level", "horizon_bucket"],
+        ["cat_id", "demand_pattern", "demand_level", "horizon_bucket"],
     ):
         for keys, grp in cal.groupby(key_cols, observed=True):
             key_tuple = (keys,) if not isinstance(keys, tuple) else keys
@@ -81,17 +86,20 @@ def apply_prediction_intervals(
     out["horizon_bucket"] = assign_horizon_bucket(out)
     out["cat_id_str"] = out["cat_id"].astype(str)
     out["pattern_str"] = out["demand_pattern"].astype(str)
+    out["level_str"] = out["demand_level"].astype(str)
 
     q_lows = np.empty(len(out), dtype=np.float64)
     q_highs = np.empty(len(out), dtype=np.float64)
     cal_n = np.empty(len(out), dtype=np.int64)
 
-    for idx, (cat, pat, hb) in enumerate(
-        zip(out["cat_id_str"], out["pattern_str"], out["horizon_bucket"])
+    for idx, (cat, pat, lvl, hb) in enumerate(
+        zip(out["cat_id_str"], out["pattern_str"], out["level_str"], out["horizon_bucket"])
     ):
         pair = (
-            lookup.get((cat, pat, hb))
-            or lookup.get((pat, hb))
+            lookup.get((cat, pat, lvl, hb))
+            or lookup.get((pat, lvl, hb))
+            or lookup.get((cat, pat, hb))
+            or lookup.get((lvl, hb))
             or lookup.get((hb,))
             or lookup[()]
         )
@@ -105,7 +113,7 @@ def apply_prediction_intervals(
     out["pi_upper"] = upper
     out["pi_width"] = upper - lower
     out["pi_cal_n"] = cal_n
-    return out.drop(columns=["cat_id_str", "pattern_str"])
+    return out.drop(columns=["cat_id_str", "pattern_str", "level_str"])
 
 
 def compute_interval_metrics(

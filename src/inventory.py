@@ -38,57 +38,71 @@ def compute_newsvendor_critical_fractile(
     return c_u / (c_u + c_o)
 
 
-def estimate_oos_lead_time_error_stats(
+def estimate_oos_horizon_error_stats(
     calibration_df: pd.DataFrame,
     forecast_col: str,
-    lead_time_days: int = 7,
-    service_level: float = 0.95,
+    horizon_days: int,
+    quantile_level: float,
     min_segment_obs: int = 5,
-) -> Tuple[pd.DataFrame, float, float]:
-    """Estimate lead-time cumulative forecast error stats from out-of-sample rolling folds.
+) -> Tuple[Dict[Tuple[str, str], Tuple[float, float, int]], Tuple[float, float, int]]:
+    """Estimate cumulative forecast error stats over an exact `horizon_days` window.
 
-    Computes e_LT = sum_{t=1..L} (actual_t - pred_t) per series and fold, then pools
-    within (cat_id, demand_pattern) segments (with fallback to overall pooled stats).
+    Computes e_h = sum_{t=1..h} (actual_t - pred_t) per series and fold from prior
+    out-of-sample folds only, and builds a hierarchical fallback lookup:
+      1. (cat_id, demand_pattern)
+      2. (demand_pattern,)
+      3. Overall pooled within the exact same horizon_days (never mixing horizons).
     """
     ordered = calibration_df.sort_values(["fold", "id", "d_num"])
-    lt_rows: List[dict] = []
+    err_rows: List[dict] = []
     for (fold_id, sid), grp in ordered.groupby(["fold", "id"], observed=True):
-        head = grp.iloc[:lead_time_days]
-        lt_err = float((head["sales"] - head[forecast_col]).sum())
-        lt_rows.append(
+        if len(grp) < horizon_days:
+            continue
+        head = grp.iloc[:horizon_days]
+        cum_err = float((head["sales"] - head[forecast_col]).sum())
+        err_rows.append(
             {
                 "fold": int(fold_id),
                 "id": str(sid),
                 "cat_id": str(head["cat_id"].iloc[0]),
                 "demand_pattern": str(head["demand_pattern"].iloc[0]),
-                "lt_error": lt_err,
+                "cum_error": cum_err,
             }
         )
 
-    err_df = pd.DataFrame(lt_rows)
-    pooled_std = float(err_df["lt_error"].std(ddof=1)) if len(err_df) > 1 else 0.0
-    pooled_quantile = float(np.quantile(err_df["lt_error"], service_level)) if len(err_df) > 0 else 0.0
-
-    seg_stats = (
-        err_df.groupby(["cat_id", "demand_pattern"], observed=True)["lt_error"]
-        .agg(
-            n_obs="count",
-            lt_error_std="std",
-            lt_error_quantile=lambda s: float(np.quantile(s, service_level)),
+    if not err_rows:
+        raise ValueError(
+            f"No calibration series have at least {horizon_days} forecast days."
         )
-        .reset_index()
-    )
-    seg_stats["lt_error_std"] = np.where(
-        (seg_stats["n_obs"] >= min_segment_obs) & seg_stats["lt_error_std"].notna(),
-        seg_stats["lt_error_std"],
-        pooled_std,
-    )
-    seg_stats["lt_error_quantile"] = np.where(
-        (seg_stats["n_obs"] >= min_segment_obs) & seg_stats["lt_error_quantile"].notna(),
-        seg_stats["lt_error_quantile"],
-        pooled_quantile,
-    )
-    return seg_stats, pooled_std, pooled_quantile
+
+    err_df = pd.DataFrame(err_rows)
+    pooled_std = float(err_df["cum_error"].std(ddof=1)) if len(err_df) > 1 else 0.0
+    pooled_q = float(np.quantile(err_df["cum_error"], quantile_level))
+    pooled_tuple = (pooled_std, pooled_q, int(len(err_df)))
+
+    pat_lookup: Dict[str, Tuple[float, float, int]] = {}
+    for pat, grp in err_df.groupby("demand_pattern", observed=True):
+        if len(grp) >= min_segment_obs:
+            pat_lookup[str(pat)] = (
+                float(grp["cum_error"].std(ddof=1)),
+                float(np.quantile(grp["cum_error"], quantile_level)),
+                int(len(grp)),
+            )
+
+    seg_lookup: Dict[Tuple[str, str], Tuple[float, float, int]] = {}
+    for (cat, pat), grp in err_df.groupby(["cat_id", "demand_pattern"], observed=True):
+        if len(grp) >= min_segment_obs:
+            seg_lookup[(str(cat), str(pat))] = (
+                float(grp["cum_error"].std(ddof=1)),
+                float(np.quantile(grp["cum_error"], quantile_level)),
+                int(len(grp)),
+            )
+        elif str(pat) in pat_lookup:
+            seg_lookup[(str(cat), str(pat))] = pat_lookup[str(pat)]
+        else:
+            seg_lookup[(str(cat), str(pat))] = pooled_tuple
+
+    return seg_lookup, pooled_tuple
 
 
 def generate_inventory_recommendations(
@@ -97,12 +111,14 @@ def generate_inventory_recommendations(
     target_fold: int = 3,
     config: InventoryConfig = InventoryConfig(),
 ) -> pd.DataFrame:
-    """Build replenishment recommendations calibrated strictly from prior out-of-sample folds.
+    """Build replenishment recommendations with distinct L and L+R error calibration.
 
-    Supports three safety_stock_method options:
-      - "empirical": max(0.0, quantile_{service_level}(e_LT))
-      - "normal": max(0.0, z_{service_level} * std(e_LT))
-      - "newsvendor": max(0.0, quantile_{critical_fractile}(e_LT))
+    - Reorder point (protection period = L):
+        expected_lead_time_demand + lead_time_safety_stock (calibrated on e_L).
+    - Order-up-to target (protection period = L + R):
+        expected_protection_demand + protection_safety_stock (calibrated on e_{L+R}).
+    - Newsvendor policy derives its critical-fractile quantile from e_{L+R} for
+      order_up_to_level (and e_L for reorder_point).
     """
     if config.safety_stock_method not in ("empirical", "normal", "newsvendor"):
         raise ValueError(f"Unsupported safety_stock_method: {config.safety_stock_method}")
@@ -123,11 +139,13 @@ def generate_inventory_recommendations(
         target_quantile = config.service_level
 
     z_score = float(NormalDist().inv_cdf(target_quantile))
-    seg_err_df, pooled_std, pooled_quantile = estimate_oos_lead_time_error_stats(
-        cal_df,
-        forecast_col=forecast_col,
-        lead_time_days=config.lead_time_days,
-        service_level=target_quantile,
+    protection_days = config.lead_time_days + config.review_period_days
+
+    lt_lookup, lt_pooled = estimate_oos_horizon_error_stats(
+        cal_df, forecast_col=forecast_col, horizon_days=config.lead_time_days, quantile_level=target_quantile
+    )
+    prot_lookup, prot_pooled = estimate_oos_horizon_error_stats(
+        cal_df, forecast_col=forecast_col, horizon_days=protection_days, quantile_level=target_quantile
     )
 
     target_df = val_preds_df[val_preds_df["fold"] == target_fold].sort_values(["id", "d_num"]).copy()
@@ -145,8 +163,6 @@ def generate_inventory_recommendations(
         .rename("expected_lead_time_demand")
         .reset_index()
     )
-
-    protection_days = config.lead_time_days + config.review_period_days
     prot_demand = (
         target_df.groupby("id", observed=True)[forecast_col]
         .apply(lambda s: float(s.iloc[:protection_days].sum()))
@@ -159,45 +175,49 @@ def generate_inventory_recommendations(
     fc_summary["cat_id"] = fc_summary["cat_id"].astype(str)
     fc_summary["demand_pattern"] = fc_summary["demand_pattern"].astype(str)
 
-    inv = (
-        fc_summary.merge(lt_demand, on="id", how="left")
-        .merge(prot_demand, on="id", how="left")
-        .merge(
-            seg_err_df[["cat_id", "demand_pattern", "lt_error_std", "lt_error_quantile"]],
-            on=["cat_id", "demand_pattern"],
-            how="left",
-        )
-    )
-    inv["lt_error_std"] = inv["lt_error_std"].fillna(pooled_std)
-    inv["lt_error_quantile"] = inv["lt_error_quantile"].fillna(pooled_quantile)
+    inv = fc_summary.merge(lt_demand, on="id", how="left").merge(prot_demand, on="id", how="left")
+
+    lt_stats = [lt_lookup.get((c, p), lt_pooled) for c, p in zip(inv["cat_id"], inv["demand_pattern"])]
+    prot_stats = [prot_lookup.get((c, p), prot_pooled) for c, p in zip(inv["cat_id"], inv["demand_pattern"])]
+
+    inv["lt_error_std"] = [s[0] for s in lt_stats]
+    inv["lt_error_quantile"] = [s[1] for s in lt_stats]
+    inv["prot_error_std"] = [s[0] for s in prot_stats]
+    inv["prot_error_quantile"] = [s[1] for s in prot_stats]
 
     inv["lead_time_days"] = config.lead_time_days
     inv["review_period_days"] = config.review_period_days
+    inv["protection_period_days"] = protection_days
     inv["service_level"] = target_quantile
     inv["safety_stock_method"] = config.safety_stock_method
     inv["z_score"] = round(z_score, 4)
 
     if config.safety_stock_method in ("empirical", "newsvendor"):
-        inv["safety_stock"] = np.maximum(0.0, inv["lt_error_quantile"])
+        inv["lead_time_safety_stock"] = np.maximum(0.0, inv["lt_error_quantile"])
+        inv["protection_safety_stock"] = np.maximum(0.0, inv["prot_error_quantile"])
     else:
-        inv["safety_stock"] = np.maximum(0.0, z_score * inv["lt_error_std"])
+        inv["lead_time_safety_stock"] = np.maximum(0.0, z_score * inv["lt_error_std"])
+        inv["protection_safety_stock"] = np.maximum(0.0, z_score * inv["prot_error_std"])
 
-    inv["reorder_point"] = inv["expected_lead_time_demand"] + inv["safety_stock"]
+    inv["reorder_point"] = inv["expected_lead_time_demand"] + inv["lead_time_safety_stock"]
 
     protection_horizon_demand = np.where(
         protection_days <= inv["horizon_days"],
         inv["expected_protection_demand"],
         inv["forecast_mean_daily"] * protection_days,
     )
-    inv["order_up_to_level"] = protection_horizon_demand + inv["safety_stock"]
+    inv["order_up_to_level"] = protection_horizon_demand + inv["protection_safety_stock"]
     inv["recommended_order_qty"] = np.ceil(inv["order_up_to_level"]).astype(int)
 
     cols = [
         "id", "item_id", "cat_id", "store_id", "demand_level", "demand_pattern",
-        "forecast_28d_total", "forecast_mean_daily", "lt_error_std", "lt_error_quantile",
-        "lead_time_days", "review_period_days", "service_level", "safety_stock_method",
-        "z_score", "expected_lead_time_demand", "safety_stock", "reorder_point",
-        "order_up_to_level", "recommended_order_qty",
+        "forecast_28d_total", "forecast_mean_daily",
+        "lt_error_std", "lt_error_quantile", "prot_error_std", "prot_error_quantile",
+        "lead_time_days", "review_period_days", "protection_period_days",
+        "service_level", "safety_stock_method", "z_score",
+        "expected_lead_time_demand", "expected_protection_demand",
+        "lead_time_safety_stock", "protection_safety_stock",
+        "reorder_point", "order_up_to_level", "recommended_order_qty",
     ]
     return inv[cols].sort_values(["cat_id", "store_id", "id"]).reset_index(drop=True)
 
@@ -208,16 +228,7 @@ def simulate_periodic_review_inventory(
     target_fold: int = 3,
     config: InventoryConfig = InventoryConfig(),
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Simulate a periodic-review (R, S) lost-sales inventory policy with cost accounting.
-
-    Assumptions:
-    - Initial on-hand inventory at day 0 equals ceil(reorder_point).
-    - Every `review_period_days` (day 0, R, 2R, ...), if inventory_position < order_up_to_level,
-      an order of ceil(order_up_to_level - inventory_position) is placed and arrives at day + L.
-    - Unmet daily demand is treated as lost sales (on-hand floored at 0).
-    - Holding cost accrues once per day on end-of-day on-hand inventory; ordering cost accrues
-      once per positive replenishment order placed; stockout penalty accrues per unmet unit.
-    """
+    """Simulate a periodic-review (R, S) lost-sales inventory policy with cost accounting."""
     target_df = val_preds_df[val_preds_df["fold"] == target_fold].sort_values(["id", "d_num"]).copy()
     target_df["id"] = target_df["id"].astype(str)
     inv_lookup = inv_df.set_index("id")
@@ -377,7 +388,8 @@ def run_inventory_policy_comparison(
                         "Forecast_Model": model_label,
                         "Safety_Stock_Method": method,
                         "Service_Level": sl,
-                        "Mean_Safety_Stock": float(inv_df["safety_stock"].mean()),
+                        "Mean_LT_Safety_Stock": float(inv_df["lead_time_safety_stock"].mean()),
+                        "Mean_Prot_Safety_Stock": float(inv_df["protection_safety_stock"].mean()),
                         "Stockout_Rate": float(overall["stockout_rate"]),
                         "Mean_Fill_Rate": float(overall["mean_fill_rate"]),
                         "Total_Unmet_Demand": float(overall["total_unmet_demand_units"]),
@@ -447,7 +459,8 @@ def run_cost_sensitivity_analysis(
                         "Critical_Fractile": round(cf, 4),
                         "Forecast_Model": model_label,
                         "Policy": policy_label,
-                        "Mean_Safety_Stock": float(inv_df["safety_stock"].mean()),
+                        "Mean_LT_Safety_Stock": float(inv_df["lead_time_safety_stock"].mean()),
+                        "Mean_Prot_Safety_Stock": float(inv_df["protection_safety_stock"].mean()),
                         "Avg_On_Hand_Inventory": float(overall["avg_on_hand_inventory"]),
                         "Mean_Fill_Rate": float(overall["mean_fill_rate"]),
                         "Stockout_Rate": float(overall["stockout_rate"]),
