@@ -1,0 +1,88 @@
+=== STEP 1: ENVIRONMENT ===
+Timestamp: 2026-12-10T22:06:10.434307
+Python: 3.14.2 (tags/v3.14.2:df79316, Dec  5 2025, 17:18:21) [MSC v.1944 64 bit (AMD64)]
+OS: Windows-11-10.0.26300-SP0
+  pandas: 3.0.2
+  numpy: 2.4.4
+  lightgbm: 4.7.0
+  scipy: 1.17.1
+  sklearn: 1.8.0
+  matplotlib: 3.10.8
+  pyarrow: 23.0.1
+  calendar.csv: 103,469 bytes
+  sales_train_evaluation.csv: 121,736,518 bytes
+  sales_train_validation.csv: 120,007,726 bytes
+  sample_submission.csv: 5,228,786 bytes
+  sell_prices.csv: 203,395,785 bytes
+
+=== STEP 2: COMPLETE UNIT TEST SUITE ===
+Command: python -m unittest discover -s tests -v
+Start: 2026-12-10T22:06:10.449091 | End: 2026-12-10T22:06:16.088635 | ExitCode: 0 | Duration: 5.64s
+test_croston_and_sba_edge_cases (test_demandlens.TestDemandLens.test_croston_and_sba_edge_cases) ... ok
+test_distinct_lead_time_and_protection_period_safety_stock (test_demandlens.TestDemandLens.test_distinct_lead_time_and_protection_period_safety_stock) ... ok
+test_empirical_safety_stock_quantiles_and_no_target_fold_leakage (test_demandlens.TestDemandLens.test_empirical_safety_stock_quantiles_and_no_target_fold_leakage) ... ok
+test_holm_bonferroni_and_cluster_bootstrap (test_demandlens.TestDemandLens.test_holm_bonferroni_and_cluster_bootstrap) ... ok
+test_inventory_oos_calibration_and_simulation (test_demandlens.TestDemandLens.test_inventory_oos_calibration_and_simulation) ... ok
+test_lag_and_rolling_features_no_target_leakage (test_demandlens.TestDemandLens.test_lag_and_rolling_features_no_target_leakage) ... ok
+test_newsvendor_critical_fractile_costs_and_lead_time_sensitivity (test_demandlens.TestDemandLens.test_newsvendor_critical_fractile_costs_and_lead_time_sensitivity) ... ok
+test_periodic_review_rs_vs_rop_and_pipeline_inventory_position (test_demandlens.TestDemandLens.test_periodic_review_rs_vs_rop_and_pipeline_inventory_position) ... ok
+test_pi_segment_demand_level_and_fallback (test_demandlens.TestDemandLens.test_pi_segment_demand_level_and_fallback) ... ok
+test_prediction_intervals_quantiles_coverage_and_no_leakage (test_demandlens.TestDemandLens.test_prediction_intervals_quantiles_coverage_and_no_leakage) ... ok
+test_recursive_forecast_no_validation_leakage (test_demandlens.TestDemandLens.test_recursive_forecast_no_validation_leakage) ... ok
+test_replenishment_arrival_timing_and_simulation_edge_cases (test_demandlens.TestDemandLens.test_replenishment_arrival_timing_and_simulation_edge_cases) ... ok
+test_rmsse_active_period_and_weighted_metric (test_demandlens.TestDemandLens.test_rmsse_active_period_and_weighted_metric) ... ok
+test_rolling_origin_date_boundaries (test_demandlens.TestDemandLens.test_rolling_origin_date_boundaries) ... ok
+test_sampling_reproducibility_and_stratification (test_demandlens.TestDemandLens.test_sampling_reproducibility_and_stratification) ... ok
+test_statistical_evaluation_ranking_and_paired_tests (test_demandlens.TestDemandLens.test_statistical_evaluation_ranking_and_paired_tests) ... ok
+test_weighted_rmsse_edge_cases (test_demandlens.TestDemandLens.test_weighted_rmsse_edge_cases) ... ok
+
+----------------------------------------------------------------------
+Ran 17 tests in 3.184s
+
+OK
+
+=== STEP 3: FRESH 150-SERIES E2E EXPERIMENT ===
+Command: python main.py --n-series 150 --results-dir results/final_validation_150 --figures-dir figures/final_validation_150 --force-preprocess
+Start: 2026-12-10T22:06:16.088686 | End: 2026-12-10T22:06:55.114584 | ExitCode: 0 | Duration: 39.03s
+Verified raw M5 dataset in: D:\DemandLens\m5-forecasting-accuracy
+
+[1/5] Preparing stratified subset (n_series=150, seed=42)...
+Loaded processed dataset: 233,575 rows x 24 columns (150 series)
+
+[2/6] Running 3-fold rolling-origin backtest (6 models)...
+  Fold 1: train <= d_1801, forecast d_1802..d_1829
+  Fold 2: train <= d_1843, forecast d_1844..d_1871
+  Fold 3: train <= d_1885, forecast d_1886..d_1913
+
+[3/6] Computing evaluation metrics, fold ranking stability & paired statistical tests...
+
+[4/6] Evaluating empirical asymmetric prediction intervals (Fold 3 from Folds 1-2)...
+
+[5/6] Running OOS inventory calibration, cost-based newsvendor & lead-time robustness...
+
+[6/6] Generating plots...
+
+=== Combined 3-Fold Results (150 series, 36.1s) ===
+             Model     WAPE      MAE      Bias     RMSE    RMSSE  Sampled_Dollar_Weighted_RMSSE  Folds
+    Seasonal Naive 0.886243 1.223016  0.116508 2.971291 0.924737                       1.070207      3
+    Moving Average 0.756955 1.044598  0.062540 2.445978 0.708388                       0.806846      3
+           Croston 0.838518 1.157155 -0.130869 2.639055 0.731748                       0.805751      3
+       Croston SBA 0.824082 1.137234 -0.055325 2.603972 0.728390                       0.801716      3
+     LightGBM (L2) 0.795016 1.097122 -0.136316 2.324828 0.720989                       0.783823      3
+LightGBM (Tweedie) 0.772681 1.066300 -0.055220 2.312083 0.707917                       0.777294      3
+
+=== Fold 3 Inventory Simulation Summary ===
+     Segment  n_series  stockout_rate  avg_on_hand_inventory  total_unmet_demand_units  total_replenishment_qty  mean_fill_rate  mean_cycle_service_level  total_holding_cost  total_stockout_cost  total_ordering_cost  total_simulated_cost
+     Overall       150       0.010714              17.825952                     178.0                   6813.0        0.983233                  0.989286             1497.38                178.0               1046.0               2721.38
+Intermittent       109       0.012123               8.295872                     108.0                   1771.0        0.979666                  0.987877              506.38                108.0                720.0               1334.38
+      Smooth        41       0.006969              43.162021                      70.0                   5042.0        0.992718                  0.993031              991.00                 70.0                326.0               1387.00
+
+
+=== STEP 5: OUTPUT VALIDATION (final_validation_150) ===
+All 21 expected CSVs present and non-empty.
+forecasts.csv verified: 12600 rows (150 series x 3 folds x 28 days), 6 models finite & non-negative.
+metrics_combined.csv verified: 6 models, zero NaNs.
+prediction_intervals_overall.csv verified: 6 rows (2 models x 3 nominal levels), zero NaNs.
+inventory_recommendations.csv verified: 150 rows, non-negative safety stocks and consistent ROP/order-up-to.
+statistical_comparisons.csv verified: 8 pairwise comparisons, zero NaNs.
+All 6 PNG figures present and non-empty in figures\final_validation_150.
