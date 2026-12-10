@@ -122,13 +122,14 @@ Three models are trained and compared on the exact same 150 series:
 
 ## 10. Inventory Planning Methodology
 
-`src/inventory.py` translates the 28-day LightGBM forecasts into a configurable replenishment policy (default: `lead_time_days=7`, `review_period_days=7`, `service_level=0.95`, `z=1.6449`):
+`src/inventory.py` translates the 28-day LightGBM forecasts into a configurable periodic-review replenishment policy (default: `lead_time_days=7`, `review_period_days=7`, `service_level=0.95`, `z=1.6449`):
 - `Expected Lead-Time Demand = sum of daily forecasts for the first L days` (days `1..lead_time_days` of the forecast horizon)
-- `Safety Stock = z * hist_std_daily * sqrt(L)` where `hist_std_daily` is the pre-validation 90-day daily demand standard deviation (strictly prior to `d_1885`). This is a simplified approximation for forecast uncertainty that assumes independent daily demand across the lead time.
+- `Safety Stock = z * hist_std_daily * sqrt(L)` where `hist_std_daily` is the pre-validation 90-day historical daily demand standard deviation (strictly prior to `d_1885`). This is a simplified **demand-variability-based** safety-stock approximation assuming independent daily demand across the lead time (it does not estimate forecast-error residuals).
 - `Reorder Point = Expected Lead-Time Demand + Safety Stock`
-- `Recommended Order Quantity = ceil(sum of daily forecasts over the review period + Safety Stock)`
+- `Order-Up-To Target = sum of daily forecasts for the first (L + R) days + Safety Stock` (covering the `7 + 7 = 14`-day protection period within the 28-day horizon)
+- `Recommended Order Quantity = ceil(Order-Up-To Target)`
 
-Outputs are saved to `results/inventory_recommendations.csv`. Because M5 does not include actual on-hand inventory, outstanding purchase orders, supplier lead times, or stockout logs, `recommended_order_qty` assumes **zero starting inventory and zero open purchase orders**. In a real retail system, net replenishment would be computed using **Inventory Position** (`On-Hand + On-Order - Backorders`), ordering `max(0, Order-Up-To Level - Inventory Position)` when Inventory Position drops to or below the Reorder Point.
+Outputs are saved to `results/inventory_recommendations.csv`. Because M5 does not include actual on-hand inventory, outstanding purchase orders, supplier lead times, or stockout logs, `recommended_order_qty` assumes **zero starting inventory and zero open purchase orders**. In a real retail system, net replenishment would be computed using **Inventory Position** (`On-Hand + On-Order - Backorders`), ordering `max(0, ceil(Order-Up-To Target - Inventory Position))` at review or when Inventory Position drops to or below the Reorder Point.
 
 ## 11. Key Findings
 
