@@ -51,6 +51,8 @@ Safety stock should reflect **forecast error over lead time**, not raw historica
 
 ### Experimental Limitations & Trade-Offs
 - **1,500-series subset** (for 2.70 GB available RAM) rather than full 30,490 series.
-- **Pooled segment-level safety stock** (since 2 prior folds per series is too small for SKU-level error std).
-- **Simulated lost-sales inventory** (M5 lacks actual on-hand inventory, open POs, and supplier lead times).
+- **Pooled segment-level safety stock & prediction intervals**: With 2 calibration folds per series, lead-time error quantiles and residual intervals are pooled by `(cat_id, demand_pattern)` (and `horizon_bucket`). This avoids noisy SKU-level quantiles, but causes `Low`-demand SKUs to be over-covered (`96.8%` at 90% nominal) and `High`-demand SKUs to be under-covered (`81.5%`). These empirical intervals carry no formal conformal coverage guarantees due to temporal dependence.
+- **Paired statistical testing at the series level**: Daily errors are autocorrelated within each SKU, so we aggregate per-series errors across folds (`n = 1,500`) before running paired Wilcoxon signed-rank tests and 95% bootstrap CIs.
+- **Newsvendor vs. fixed service level**: The newsvendor critical fractile `c_u / (c_u + c_o)` adapts safety stock to holding vs. stockout cost ratios, outperforming a fixed 95% policy on total simulated cost across all tested cost scenarios and lead times (`3, 7, 14` days).
+- **Simulated lost-sales inventory**: M5 lacks actual on-hand inventory, open POs, and supplier lead times.
 - **Observational associations**: Feature importance, SNAP, and price features reflect predictive associations, not causal effects or measured price elasticity.

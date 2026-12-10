@@ -9,7 +9,9 @@ import numpy as np
 import pandas as pd
 
 from src.evaluation import (
+    compute_fold_ranking_stability,
     compute_metrics,
+    compute_paired_statistical_tests,
     compute_pre_origin_dollar_weights,
     compute_series_rmsse_denominators,
 )
@@ -27,12 +29,20 @@ from src.forecasting import (
 )
 from src.inventory import (
     InventoryConfig,
+    compute_newsvendor_critical_fractile,
     estimate_oos_lead_time_error_stats,
     generate_inventory_recommendations,
     run_inventory_policy_comparison,
+    run_lead_time_robustness,
     simulate_periodic_review_inventory,
 )
 from src.preprocessing import select_representative_series
+from src.uncertainty import (
+    apply_prediction_intervals,
+    calibrate_asymmetric_residual_quantiles,
+    compute_interval_metrics,
+    evaluate_prediction_intervals,
+)
 
 
 def _make_synthetic_panel(n_series: int = 4, n_days: int = 80) -> pd.DataFrame:
@@ -312,6 +322,115 @@ class TestDemandLens(unittest.TestCase):
         self.assertAlmostEqual(s_time["total_replenishment_qty"], 10.0, places=5)
         self.assertAlmostEqual(s_zero["fill_rate"], 1.0, places=5)
         self.assertAlmostEqual(s_zero["stockout_rate"], 0.0, places=5)
+
+    def test_prediction_intervals_quantiles_coverage_and_no_leakage(self) -> None:
+        rows = []
+        for fold, train_end, residuals in [(1, 10, [-1.0, 0.0, 1.0, 3.0] * 10), (3, 50, [0.0, 1.0, 2.0, 4.0] * 10)]:
+            for i, res in enumerate(residuals):
+                pred = 0.5 if i % 2 == 0 else 5.0
+                rows.append(
+                    {
+                        "fold": fold,
+                        "train_end_day": train_end,
+                        "d_num": train_end + 1 + (i % 28),
+                        "id": f"S_{i % 4}",
+                        "cat_id": "FOODS",
+                        "demand_pattern": "Smooth",
+                        "demand_level": "Medium",
+                        "pred_lgbm_tweedie": pred,
+                        "pred_lgbm_l2": pred,
+                        "sales": max(0.0, pred + res),
+                    }
+                )
+        df = pd.DataFrame(rows)
+        cal = df[df["fold"] < 3]
+        tgt = df[df["fold"] == 3]
+
+        _, lookup = calibrate_asymmetric_residual_quantiles(cal, "pred_lgbm_tweedie", nominal_level=0.80, min_obs=5)
+        pi_df = apply_prediction_intervals(tgt, lookup, "pred_lgbm_tweedie")
+
+        self.assertTrue((pi_df["pi_lower"] >= 0.0).all())
+        self.assertTrue((pi_df["pi_upper"] >= pi_df["pi_lower"]).all())
+
+        m = compute_interval_metrics(pi_df, nominal_level=0.80)
+        self.assertGreaterEqual(m["Empirical_Coverage"], 0.0)
+        self.assertLessEqual(m["Empirical_Coverage"], 1.0)
+        self.assertGreaterEqual(m["Mean_Interval_Score"], m["Mean_Interval_Width"])
+
+        with self.assertRaises(ValueError):
+            evaluate_prediction_intervals(df[df["fold"] == 3], target_fold=3)
+
+    def test_newsvendor_critical_fractile_costs_and_lead_time_sensitivity(self) -> None:
+        cf = compute_newsvendor_critical_fractile(stockout_penalty_per_unit=1.0, holding_cost_per_unit_day=0.02, review_period_days=7)
+        self.assertAlmostEqual(cf, 1.0 / (1.0 + 0.14), places=6)
+
+        rows = []
+        for fold in (1, 2, 3):
+            for d in range(1, 29):
+                rows.append(
+                    {
+                        "fold": fold,
+                        "id": "S1",
+                        "item_id": "S1",
+                        "cat_id": "FOODS",
+                        "store_id": "CA_1",
+                        "demand_level": "Medium",
+                        "demand_pattern": "Smooth",
+                        "d_num": (fold - 1) * 28 + d,
+                        "sales": 3.0 if d % 2 == 0 else 1.0,
+                        "pred_lgbm_tweedie": 2.0,
+                    }
+                )
+        df = pd.DataFrame(rows)
+        cfg = InventoryConfig(
+            lead_time_days=7,
+            review_period_days=7,
+            safety_stock_method="newsvendor",
+            holding_cost_per_unit_day=0.02,
+            stockout_penalty_per_unit=1.0,
+            fixed_order_cost=2.0,
+        )
+        inv = generate_inventory_recommendations(df, "pred_lgbm_tweedie", target_fold=3, config=cfg)
+        self.assertAlmostEqual(inv.iloc[0]["service_level"], cf, places=4)
+
+        sim_ps, sim_sum = simulate_periodic_review_inventory(df, inv, target_fold=3, config=cfg)
+        expected_total = (
+            sim_ps.iloc[0]["total_holding_cost"]
+            + sim_ps.iloc[0]["total_stockout_cost"]
+            + sim_ps.iloc[0]["total_ordering_cost"]
+        )
+        self.assertAlmostEqual(sim_ps.iloc[0]["total_simulated_cost"], expected_total, places=6)
+        self.assertAlmostEqual(sim_sum.iloc[0]["total_simulated_cost"], expected_total, places=6)
+
+        lt_df = run_lead_time_robustness(df, "pred_lgbm_tweedie", lead_times=(3, 7, 14), target_fold=3)
+        self.assertEqual(set(lt_df["Lead_Time_Days"]), {3, 7, 14})
+
+    def test_statistical_evaluation_ranking_and_paired_tests(self) -> None:
+        fold_df = pd.DataFrame(
+            [
+                {"Fold": 1, "Model": "A", "WAPE": 0.7, "RMSE": 1.5, "RMSSE": 0.7, "Sampled_Dollar_Weighted_RMSSE": 0.75},
+                {"Fold": 1, "Model": "B", "WAPE": 0.8, "RMSE": 1.6, "RMSSE": 0.8, "Sampled_Dollar_Weighted_RMSSE": 0.85},
+                {"Fold": 2, "Model": "A", "WAPE": 0.72, "RMSE": 1.52, "RMSSE": 0.71, "Sampled_Dollar_Weighted_RMSSE": 0.76},
+                {"Fold": 2, "Model": "B", "WAPE": 0.82, "RMSE": 1.62, "RMSSE": 0.81, "Sampled_Dollar_Weighted_RMSSE": 0.86},
+            ]
+        )
+        rk = compute_fold_ranking_stability(fold_df)
+        self.assertEqual(rk.loc[rk["Model"] == "A", "WAPE_mean_rank"].iloc[0], 1.0)
+        self.assertEqual(rk.loc[rk["Model"] == "A", "WAPE_rank_std"].iloc[0], 0.0)
+
+        ps_df = pd.DataFrame(
+            [
+                {"id": f"S_{i}", "Model": "A", "Fold": 1, "RMSSE": 0.7 + 0.01 * i, "abs_err_sum": 14.0}
+                for i in range(10)
+            ]
+            + [
+                {"id": f"S_{i}", "Model": "B", "Fold": 1, "RMSSE": 0.7 + 0.01 * i, "abs_err_sum": 14.0}
+                for i in range(10)
+            ]
+        )
+        st = compute_paired_statistical_tests(ps_df, model_pairs=(("A", "B"),), n_boot=100)
+        self.assertTrue((st["Wilcoxon_p_value"] == 1.0).all())
+        self.assertTrue((st["Mean_Diff_A_minus_B"] == 0.0).all())
 
 
 if __name__ == "__main__":

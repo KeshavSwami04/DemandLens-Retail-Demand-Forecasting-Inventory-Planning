@@ -1,9 +1,13 @@
 """Evaluation metrics (WAPE, RMSE, active-period RMSSE, sampled dollar-weighted RMSSE) for DemandLens."""
 
-from typing import Dict, List, Tuple
+from typing import Dict, List, Sequence, Tuple
 # pyrefly: ignore[missing-import]
 import numpy as np
 import pandas as pd
+# pyrefly: ignore[missing-import]
+from scipy import stats
+# pyrefly: ignore[missing-import]
+from scipy import stats
 
 
 def compute_series_rmsse_denominators(
@@ -70,6 +74,8 @@ def compute_metrics(
 
     total_actual = np.sum(np.abs(y_true))
     wape = float(np.sum(np.abs(y_true - y_pred)) / total_actual) if total_actual > 0 else np.nan
+    mae = float(np.mean(np.abs(y_true - y_pred)))
+    bias = float(np.mean(y_true - y_pred))
     rmse = float(np.sqrt(np.mean((y_true - y_pred) ** 2)))
 
     eval_df = pd.DataFrame({"id": pd.Series(series_ids).astype(str), "sq_err": (y_true - y_pred) ** 2})
@@ -93,6 +99,8 @@ def compute_metrics(
 
     return {
         "WAPE": wape,
+        "MAE": mae,
+        "Bias": bias,
         "RMSE": rmse,
         "RMSSE": rmsse,
         "Sampled_Dollar_Weighted_RMSSE": weighted_rmsse,
@@ -174,12 +182,16 @@ def evaluate_rolling_backtest(
         y_pred = val_preds_df[col].to_numpy(dtype=np.float64)
         total_act = np.sum(np.abs(y_true))
         wape = float(np.sum(np.abs(y_true - y_pred)) / total_act) if total_act > 0 else np.nan
+        mae = float(np.mean(np.abs(y_true - y_pred)))
+        bias = float(np.mean(y_true - y_pred))
         rmse = float(np.sqrt(np.mean((y_true - y_pred) ** 2)))
         m_folds = fold_df[fold_df["Model"] == model_name]
         combined_rows.append(
             {
                 "Model": model_name,
                 "WAPE": wape,
+                "MAE": mae,
+                "Bias": bias,
                 "RMSE": rmse,
                 "RMSSE": float(m_folds["RMSSE"].mean()),
                 "Sampled_Dollar_Weighted_RMSSE": float(m_folds["Sampled_Dollar_Weighted_RMSSE"].mean()),
@@ -222,3 +234,93 @@ def evaluate_rolling_backtest(
         "by_demand_level": _segment_table("demand_level"),
         "by_pattern": _segment_table("demand_pattern"),
     }
+
+
+def compute_fold_ranking_stability(fold_df: pd.DataFrame) -> pd.DataFrame:
+    """Rank models within each fold (1=best) and summarize rank stability across folds."""
+    ranked = fold_df.copy()
+    for metric in ("WAPE", "RMSE", "RMSSE", "Sampled_Dollar_Weighted_RMSSE"):
+        ranked[f"{metric}_rank"] = ranked.groupby("Fold")[metric].rank(method="min", ascending=True)
+
+    summary_rows: List[dict] = []
+    for model_name, grp in ranked.groupby("Model", sort=False):
+        row = {"Model": model_name, "N_Folds": len(grp)}
+        for metric in ("WAPE", "RMSE", "RMSSE", "Sampled_Dollar_Weighted_RMSSE"):
+            r = grp[f"{metric}_rank"]
+            row[f"{metric}_mean_rank"] = float(r.mean())
+            row[f"{metric}_rank_std"] = float(r.std(ddof=1)) if len(r) > 1 else 0.0
+        summary_rows.append(row)
+    return pd.DataFrame(summary_rows).sort_values("Sampled_Dollar_Weighted_RMSSE_mean_rank").reset_index(drop=True)
+
+
+def compute_paired_statistical_tests(
+    per_series_df: pd.DataFrame,
+    model_pairs: Sequence[Tuple[str, str]] = (
+        ("LightGBM (L2)", "Moving Average"),
+        ("LightGBM (Tweedie)", "LightGBM (L2)"),
+        ("LightGBM (Tweedie)", "Moving Average"),
+        ("Croston SBA", "Croston"),
+    ),
+    n_boot: int = 2000,
+    seed: int = 42,
+) -> pd.DataFrame:
+    """Run paired Wilcoxon signed-rank tests on series-level mean errors across folds.
+
+    Aggregates per-series errors across folds first (one observation per series) so
+    temporally correlated daily observations are not treated as independent samples.
+    """
+    ps = per_series_df.copy()
+    ps["MAE"] = ps["abs_err_sum"] / 28.0
+    series_means = (
+        ps.groupby(["Model", "id"], observed=True)[["RMSSE", "MAE"]]
+        .mean()
+        .reset_index()
+    )
+
+    rng = np.random.default_rng(seed)
+    rows: List[dict] = []
+
+    for metric in ("RMSSE", "MAE"):
+        piv = series_means.pivot(index="id", columns="Model", values=metric)
+        for model_a, model_b in model_pairs:
+            if model_a not in piv.columns or model_b not in piv.columns:
+                continue
+            pair = piv[[model_a, model_b]].dropna()
+            if len(pair) < 2:
+                continue
+
+            diff = (pair[model_a] - pair[model_b]).to_numpy(dtype=np.float64)
+            mean_diff = float(np.mean(diff))
+            median_diff = float(np.median(diff))
+            std_diff = float(np.std(diff, ddof=1))
+            cohens_dz = mean_diff / std_diff if std_diff > 0 else 0.0
+
+            if np.allclose(diff, 0.0):
+                p_val = 1.0
+            else:
+                _, p_val = stats.wilcoxon(diff, alternative="two-sided", zero_method="wilcox")
+                p_val = float(p_val)
+
+            boot_means = np.empty(n_boot, dtype=np.float64)
+            n_obs = len(diff)
+            for b in range(n_boot):
+                idx = rng.integers(0, n_obs, size=n_obs)
+                boot_means[b] = np.mean(diff[idx])
+            ci_low, ci_high = np.quantile(boot_means, [0.025, 0.975])
+
+            rows.append(
+                {
+                    "Metric": metric,
+                    "Model_A": model_a,
+                    "Model_B": model_b,
+                    "N_Series": int(n_obs),
+                    "Mean_Diff_A_minus_B": mean_diff,
+                    "Median_Diff_A_minus_B": median_diff,
+                    "CI_95_Low": float(ci_low),
+                    "CI_95_High": float(ci_high),
+                    "Cohens_dz": float(cohens_dz),
+                    "Wilcoxon_p_value": p_val,
+                }
+            )
+
+    return pd.DataFrame(rows)

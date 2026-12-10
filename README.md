@@ -50,8 +50,9 @@ DemandLens/
 │   ├── preprocessing.py       # Pre-origin stratified sampling & Parquet export
 │   ├── feature_engineering.py # Causal lags, shifted rolling stats, calendar & price features
 │   ├── forecasting.py         # 6 models + 3-fold rolling-origin recursive backtesting
-│   ├── evaluation.py          # WAPE, RMSE, active-period RMSSE, sampled dollar-weighted RMSSE
-│   ├── inventory.py           # OOS error-calibrated safety stock & periodic-review simulation
+│   ├── evaluation.py          # WAPE, MAE, Bias, RMSE, RMSSE, fold stability & paired tests
+│   ├── inventory.py           # OOS error calibration, newsvendor optimization & simulation
+│   ├── uncertainty.py         # Empirical asymmetric prediction intervals & interval score
 │   └── visualization.py       # 6 focused analytical plots
 ├── tests/
 │   └── test_demandlens.py     # Unit tests (leakage, Croston/SBA, RMSSE, inventory)
@@ -119,14 +120,34 @@ For every fold:
 
 ### Combined 3-Fold Performance (`results/metrics_combined.csv`)
 
-| Model | WAPE | RMSE | RMSSE | Sampled Dollar-Weighted RMSSE |
+| Model | WAPE | MAE | Bias | RMSE | RMSSE | Sampled Dollar-Weighted RMSSE |
+|---|---:|---:|---:|---:|---:|---:|
+| Seasonal Naive | 0.9499 | 1.0809 | +0.0086 | 2.4308 | 0.9247 | 1.0985 |
+| Moving Average | **0.7994** | **0.9096** | +0.0201 | 1.9099 | **0.6974** | 0.8266 |
+| Croston | 0.8785 | 0.9997 | -0.0912 | 2.0276 | 0.7262 | 0.8351 |
+| Croston SBA | 0.8637 | 0.9828 | -0.0297 | 2.0055 | 0.7225 | 0.8286 |
+| LightGBM (L2) | 0.8394 | 0.9551 | -0.1212 | **1.8162** | 0.7229 | **0.7971** |
+| LightGBM (Tweedie) | 0.8514 | 0.9688 | -0.1697 | 1.8483 | 0.7154 | 0.8013 |
+
+### Statistical Comparison & Fold Ranking Stability (`results/statistical_comparisons.csv`, `results/fold_ranking_stability.csv`)
+To avoid treating temporally correlated daily observations as independent, paired **Wilcoxon signed-rank tests** and **95% bootstrap CIs** (`n_boot=2000`) are run on **series-level 3-fold mean errors (`n = 1,500`)**:
+- `LightGBM (Tweedie)` vs. `LightGBM (L2)` (RMSSE): mean difference `-0.0075` (`95% CI [-0.0116, -0.0035]`, Cohen's $d_z = -0.092$, $p = 5.42 \times 10^{-7}$).
+- `Croston SBA` vs. `Croston` (RMSSE): mean difference `-0.0037` (`95% CI [-0.0042, -0.0033]`, $d_z = -0.410$, $p = 4.60 \times 10^{-67}$).
+- `LightGBM (L2)` vs. `Moving Average` (unweighted RMSSE): mean difference `+0.0256` (`95% CI [0.0210, 0.0303]`, $d_z = +0.284$, $p = 1.46 \times 10^{-13}$)—confirming that Moving Average's unweighted advantage is consistent across SKUs even though LightGBM (L2) ranks #1 on `RMSE` (mean rank `1.33`) and `Sampled Dollar-Weighted RMSSE` (mean rank `1.33`).
+
+### Empirical Asymmetric Prediction Intervals (`results/prediction_intervals_*.csv`)
+Asymmetric lower/upper residual quantiles (`r = y - y_hat`) are calibrated strictly on **Folds 1–2 (`84,000` observations)** with hierarchical fallback `(cat_id, demand_pattern, horizon_bucket) -> (demand_pattern, horizon_bucket) -> (horizon_bucket) -> overall`, clamped to non-negative bounds, and evaluated on **Fold 3 (`42,000` observations)**:
+
+| Model | Nominal | Empirical Coverage | Mean Width | Interval Score |
 |---|---:|---:|---:|---:|
-| Seasonal Naive | 0.9499 | 2.4308 | 0.9247 | 1.0985 |
-| Moving Average | **0.7994** | 1.9099 | **0.6974** | 0.8266 |
-| Croston | 0.8785 | 2.0276 | 0.7262 | 0.8351 |
-| Croston SBA | 0.8637 | 2.0055 | 0.7225 | 0.8286 |
-| LightGBM (L2) | 0.8394 | **1.8162** | 0.7229 | **0.7971** |
-| LightGBM (Tweedie) | 0.8514 | 1.8483 | 0.7154 | 0.8013 |
+| LightGBM (L2) | 80% | 78.44% | 2.103 | 4.668 |
+| LightGBM (L2) | 90% | 89.16% | 3.123 | 6.222 |
+| LightGBM (L2) | 95% | 94.81% | 4.136 | 7.984 |
+| LightGBM (Tweedie) | 80% | 78.72% | 2.145 | 4.723 |
+| LightGBM (Tweedie) | 90% | 89.56% | 3.122 | 6.252 |
+| LightGBM (Tweedie) | 95% | 94.90% | 4.159 | 7.968 |
+
+*Calibration limitation*: These are empirically calibrated intervals without formal conformal coverage guarantees due to temporal dependence and limited calibration folds (2 prior folds). Segment analysis shows `Low`-demand SKUs are over-covered (`96.84%` at 90% nominal for Tweedie) while `High`-demand SKUs are under-covered (`81.46%`), because residual quantiles are pooled across demand levels.
 
 ### Segment-Level Findings
 - **Smooth vs. Intermittent (`results/metrics_by_pattern.csv`)**:
@@ -171,6 +192,13 @@ Assumptions: `L = 7`, `R = 7`, initial on-hand = `ceil(Reorder Point)`, lost-sal
 | LightGBM (Tweedie) | empirical | 0.98 | 10.41 | 0.72% | 98.90% | 1,530 | 16.34 |
 
 **Key policy trade-off**: At `90%` and `95%`, the empirical quantile achieves high fill rates (`95.8%–97.6%`) with ~20% lower average on-hand inventory than the normal approximation, because retail forecast errors are right-skewed rather than Gaussian. At `98%`, both methods converge as the empirical quantile captures heavy right-tail spikes. Between models, `LightGBM (Tweedie)` yields slightly higher fill rates and lower stockout rates, while `LightGBM (L2)` yields fewer total unmet units on high-volume SKUs.
+
+### Newsvendor Cost Optimization & Lead-Time Robustness (`results/inventory_cost_sensitivity.csv`, `results/inventory_lead_time_robustness.csv`)
+In addition to fixed-service-level policies, `src/inventory.py` implements a **newsvendor critical-fractile policy** (`cf = c_u / (c_u + c_o)`, where `c_u = stockout_penalty_per_unit` and `c_o = holding_cost_per_unit_day * review_period_days`, with `fixed_order_cost` accrued once per positive replenishment order):
+- **Baseline (`h=\$0.02/day`, `c_u=\$1.00`, `K=\$2.00`, `cf=0.8772`)**: Newsvendor reduces total simulated cost vs. Fixed 95% Empirical (`\$21,659.34` vs. `\$22,444.98` for Tweedie; `\$21,563.70` vs. `\$22,415.30` for L2) by holding lower average inventory (`9.43` vs. `11.64–11.83`).
+- **High Holding (`h=\$0.05/day`, `c_u=\$0.50`, `cf=0.5882`)**: Newsvendor lowers total simulated cost by ~23% (`\$27,524–\$27,533` vs. `\$35,871–\$36,206`) by minimizing excess holding buffer.
+- **Low Holding / High Penalty (`h=\$0.01/day`, `c_u=\$2.00`, `cf=0.9662`)**: Newsvendor increases safety stock (`7.82–8.31` vs. `5.55–5.84`) to cut unmet demand and total cost (`\$19,525.53` vs. `\$19,684.15` for L2).
+- **Lead-Time Robustness (`L = 3, 7, 14` days, Tweedie)**: Across all three lead times, average on-hand inventory scales with lead time (`7.50` -> `9.43` -> `13.99` under Newsvendor; `8.99` -> `11.64` -> `18.16` under 95% Empirical), and Newsvendor consistently achieves lower total simulated cost (`\$19,902` vs. `\$20,216` at `L=3`; `\$21,659` vs. `\$22,445` at `L=7`; `\$24,459` vs. `\$27,026` at `L=14`).
 
 ![Inventory Simulation Results](figures/06_inventory_simulation_results.png)
 
