@@ -26,10 +26,14 @@ def compute_newsvendor_critical_fractile(
     holding_cost_per_unit_day: float,
     review_period_days: int,
 ) -> float:
-    """Compute newsvendor critical fractile: c_u / (c_u + c_o).
+    """Compute simplified marginal newsvendor critical fractile: c_u / (c_u + c_o).
 
-    Underage cost c_u = stockout_penalty_per_unit.
-    Overage cost c_o = holding_cost_per_unit_day * review_period_days.
+    Simplified cost model:
+    - Underage cost c_u = stockout_penalty_per_unit (lost-sales penalty per unit short).
+    - Overage cost c_o = holding_cost_per_unit_day * review_period_days (approximate
+      holding exposure for one excess unit carried across one review cycle R).
+    - Fixed ordering cost K is kept separate from this unit-level marginal trade-off
+      and is accrued once per positive replenishment order in simulation.
     """
     c_u = float(stockout_penalty_per_unit)
     c_o = float(holding_cost_per_unit_day) * float(review_period_days)
@@ -228,7 +232,18 @@ def simulate_periodic_review_inventory(
     target_fold: int = 3,
     config: InventoryConfig = InventoryConfig(),
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Simulate a periodic-review (R, S) lost-sales inventory policy with cost accounting."""
+    """Simulate a periodic-review (R, S) lost-sales inventory policy with cost accounting.
+
+    Operative replenishment rule: Periodic-review (R, S) order-up-to policy.
+    - Every `review_period_days` (t % R == 0), inventory position (on_hand + in_transit)
+      is compared against `order_up_to_level` (S). If below S, an order of
+      ceil(S - inventory_position) is placed and arrives at day t + lead_time_days.
+    - `reorder_point` is a separately calculated lead-time reference/risk threshold
+      used only to initialize day-0 starting inventory (`on_hand = ceil(reorder_point)`);
+      it is NOT an active continuous-review (s, Q) trigger during the simulation.
+    - Costs: end-of-day on-hand holding cost + per-unit lost-sales penalty + fixed
+      ordering cost accrued once per positive order placed (no double counting).
+    """
     target_df = val_preds_df[val_preds_df["fold"] == target_fold].sort_values(["id", "d_num"]).copy()
     target_df["id"] = target_df["id"].astype(str)
     inv_lookup = inv_df.set_index("id")

@@ -118,7 +118,7 @@ For every fold:
 
 ## 8. Results (1,500 Series, 3-Fold Rolling-Origin)
 
-### Combined 3-Fold Performance (`results/metrics_combined.csv`)
+### Combined 3-Fold Performance (`results/v2_1500/metrics_combined.csv`)
 
 | Model | WAPE | MAE | Bias | RMSE | RMSSE | Sampled Dollar-Weighted RMSSE |
 |---|---:|---:|---:|---:|---:|---:|
@@ -151,26 +151,29 @@ Asymmetric lower/upper residual quantiles (`r = y - y_hat`) are calibrated stric
 Adding `demand_level` to the calibration hierarchy substantially improves segment calibration (90% Tweedie): `High`-demand coverage improves from `81.46%` (score `12.56`) to **`89.74%`** (score **`10.83`**), while `Low`-demand intervals tighten from width `1.84` (`96.84%`) to **`1.36`** (`87.54%`). These remain empirically calibrated intervals without formal conformal guarantees due to temporal dependence and limited calibration folds.
 
 ### Segment-Level Findings
-- **Smooth vs. Intermittent (`results/metrics_by_pattern.csv`)**:
+- **Smooth vs. Intermittent (`results/v2_1500/metrics_by_pattern.csv`)**:
   - On **Smooth** series (413 series), **LightGBM (L2)** achieves the best performance across all three metrics (WAPE `0.6461`, RMSE `2.9249`, RMSSE `0.7088`), beating Moving Average (`0.6476` / `3.1234` / `0.7176`) and Seasonal Naive (`0.8058` / `3.9293` / `0.9515`).
   - On **Intermittent** series (1,087 series, 72.5% of sample), **Moving Average** achieves the lowest WAPE (`1.0994`) and RMSSE (`0.6897`), while **LightGBM (L2)** has the lowest RMSE (`1.1408`) and **LightGBM (Tweedie)** improves over L2 on both WAPE (`1.2058` vs `1.2214`) and RMSSE (`0.7104` vs `0.7283`).
-- **Low vs. High Demand (`results/metrics_by_demand_level.csv`)**:
+- **Low vs. High Demand (`results/v2_1500/metrics_by_demand_level.csv`)**:
   - **Low-demand**: `Moving Average` leads on WAPE (`1.3719`) and RMSSE (`0.6533`); `LightGBM (Tweedie)` leads on RMSE (`0.6163`) and beats `LightGBM (L2)` on all three metrics.
   - **High-demand**: `LightGBM (L2)` leads on RMSE (`2.9196`) and RMSSE (`0.7214`), closely matching `Moving Average` on WAPE (`0.6780` vs `0.6732`).
 - **Croston vs. SBA**: `Croston SBA` beats classic `Croston` across every metric and segment, confirming its theoretical bias reduction on intermittent series.
 
-![Combined Model Comparison](figures/05_combined_model_comparison.png)
-![Model Performance Across Folds](figures/02_model_performance_across_folds.png)
-![Intermittent vs Smooth Comparison](figures/03_intermittent_vs_smooth_comparison.png)
+![Combined Model Comparison](figures/v2_1500/05_combined_model_comparison.png)
+![Model Performance Across Folds](figures/v2_1500/02_model_performance_across_folds.png)
+![Intermittent vs Smooth Comparison](figures/v2_1500/03_intermittent_vs_smooth_comparison.png)
 
 ---
 
 ## 9. Inventory Policy and Simulation (`src/inventory.py`)
 
-`src/inventory.py` calibrates safety stock strictly from **out-of-sample cumulative forecast errors** in prior folds (`Folds 1–2`), pooled by `(cat_id, demand_pattern)` with hierarchical fallback within the **exact same horizon** (never substituting `L` for `L + R` or touching target-fold actuals):
-- **Lead-Time Safety Stock (`L = 7` days)**: Calibrated on `e_L = sum_{t=1..L} (actual_t - pred_t)` -> `Reorder Point = Expected Lead-Time Demand + Lead-Time Safety Stock`.
-- **Protection-Period Safety Stock (`L + R = 14` days)**: Calibrated separately on `e_{L+R} = sum_{t=1..L+R} (actual_t - pred_t)` -> `Order-Up-To Target = Expected Protection-Period Demand + Protection-Period Safety Stock`.
-- **Newsvendor Critical Fractile**: `cf = c_u / (c_u + c_o)` (`c_u = stockout_penalty_per_unit`, `c_o = holding_cost_per_unit_day * review_period_days`), applied to the **`L + R` protection-period** error distribution for `order_up_to_level`.
+`src/inventory.py` implements a **periodic-review $(R, S)$ order-up-to policy** (not a continuous-review $(s, Q)$ reorder-point policy):
+- Every `review_period_days` (`R = 7`), inventory position (`on_hand + in_transit`) is compared against `order_up_to_level` (`S`). If below `S`, an order of `ceil(S - inventory_position)` is placed and arrives after `lead_time_days` (`L = 7`).
+- `reorder_point` (`s`, calibrated over `L`) is a separately calculated **reference / lead-time risk threshold** used only to initialize day-0 starting inventory (`on_hand = ceil(reorder_point)`); it is not an active continuous-review trigger during the simulation.
+- Safety stock is calibrated strictly from **out-of-sample cumulative forecast errors** in prior folds (`Folds 1–2`), pooled by `(cat_id, demand_pattern)` with hierarchical fallback within the **exact same horizon** (never substituting `L` for `L + R` or touching target-fold actuals):
+  - **Lead-Time Safety Stock (`L = 7` days)**: Calibrated on `e_L = sum_{t=1..L} (actual_t - pred_t)` -> `Reorder Point = Expected Lead-Time Demand + Lead-Time Safety Stock`.
+  - **Protection-Period Safety Stock (`L + R = 14` days)**: Calibrated separately on `e_{L+R} = sum_{t=1..L+R} (actual_t - pred_t)` -> `Order-Up-To Target = Expected Protection-Period Demand + Protection-Period Safety Stock`.
+- **Simplified Newsvendor Cost Model**: `cf = c_u / (c_u + c_o)` where `c_u = stockout_penalty_per_unit` and `c_o = holding_cost_per_unit_day * review_period_days` (approximating holding exposure over one review cycle), applied to the **`L + R` protection-period** error distribution `e_{L+R}` for `order_up_to_level`. Fixed ordering cost `K` is kept separate from this unit-level marginal critical fractile and accrued once per positive replenishment order in simulation.
 
 ### Corrected Fold 3 Policy Comparison (`results/v2_1500/inventory_cost_sensitivity.csv`, Baseline `h=\$0.02/day`, `c_u=\$1.00`, `K=\$2.00`, `cf=0.8772`)
 Assumptions: `L = 7`, `R = 7`, initial on-hand = `ceil(Reorder Point)`, lost-sales treatment for unmet demand. All results are **simulated** historical-demand outcomes.
@@ -182,14 +185,13 @@ Assumptions: `L = 7`, `R = 7`, initial on-hand = `ceil(Reorder Point)`, lost-sal
 | LightGBM (Tweedie) | Fixed SL 95% (Empirical) | 5.55 | 9.10 | 14.20 | 98.64% | \$23,945.22 |
 | LightGBM (Tweedie) | Newsvendor Cost-Based | 3.15 | 4.69 | 10.48 | 96.80% | \$21,941.18 |
 
-### Newsvendor Cost Optimization & Lead-Time Robustness (`results/inventory_cost_sensitivity.csv`, `results/inventory_lead_time_robustness.csv`)
-In addition to fixed-service-level policies, `src/inventory.py` implements a **newsvendor critical-fractile policy** (`cf = c_u / (c_u + c_o)`, where `c_u = stockout_penalty_per_unit` and `c_o = holding_cost_per_unit_day * review_period_days`, with `fixed_order_cost` accrued once per positive replenishment order):
-- **Baseline (`h=\$0.02/day`, `c_u=\$1.00`, `K=\$2.00`, `cf=0.8772`)**: Newsvendor reduces total simulated cost vs. Fixed 95% Empirical (`\$21,659.34` vs. `\$22,444.98` for Tweedie; `\$21,563.70` vs. `\$22,415.30` for L2) by holding lower average inventory (`9.43` vs. `11.64–11.83`).
-- **High Holding (`h=\$0.05/day`, `c_u=\$0.50`, `cf=0.5882`)**: Newsvendor lowers total simulated cost by ~23% (`\$27,524–\$27,533` vs. `\$35,871–\$36,206`) by minimizing excess holding buffer.
-- **Low Holding / High Penalty (`h=\$0.01/day`, `c_u=\$2.00`, `cf=0.9662`)**: Newsvendor increases safety stock (`7.82–8.31` vs. `5.55–5.84`) to cut unmet demand and total cost (`\$19,525.53` vs. `\$19,684.15` for L2).
-- **Lead-Time Robustness (`L = 3, 7, 14` days, Tweedie)**: Across all three lead times, average on-hand inventory scales with lead time (`7.50` -> `9.43` -> `13.99` under Newsvendor; `8.99` -> `11.64` -> `18.16` under 95% Empirical), and Newsvendor consistently achieves lower total simulated cost (`\$19,902` vs. `\$20,216` at `L=3`; `\$21,659` vs. `\$22,445` at `L=7`; `\$24,459` vs. `\$27,026` at `L=14`).
+### Newsvendor Cost Sensitivity & Lead-Time Robustness (`results/v2_1500/inventory_cost_sensitivity.csv`, `results/v2_1500/inventory_lead_time_robustness.csv`)
+- **Baseline (`h=\$0.02/day`, `c_u=\$1.00`, `cf=0.8772`)**: Newsvendor reduces total simulated cost vs. Fixed 95% Empirical (`\$21,941.18` vs. `\$23,945.22` for Tweedie; `\$21,758.38` vs. `\$23,505.28` for L2) by holding lower average inventory (`10.48` vs. `14.20` for Tweedie).
+- **High Holding (`h=\$0.05/day`, `c_u=\$0.50`, `cf=0.5882`)**: Newsvendor lowers total simulated cost by ~32–33% (`\$27,551.80` vs. `\$40,212.20` for L2; `\$27,509.70` vs. `\$40,953.05` for Tweedie) by reducing protection-period safety stock near zero (`0.00–0.13`) and accepting `88.0%–88.7%` fill rate.
+- **Low Holding / High Penalty (`h=\$0.01/day`, `c_u=\$2.00`, `cf=0.9662`)**: Newsvendor raises protection-period safety stock (`11.01–11.35` vs. `8.69–9.10`) to achieve `>99.0%` fill rate (`\$19,529.00` vs. `\$19,267.14` for L2; `\$19,960.77` vs. `\$19,755.11` for Tweedie).
+- **Lead-Time Robustness (`L = 3, 7, 14` days, Tweedie)**: Average on-hand scales with lead time (`8.73` -> `10.48` -> `14.76` under Newsvendor; `11.70` -> `14.20` -> `19.62` under Fixed 95% Empirical), and Newsvendor achieves lower total simulated cost at all three lead times (`\$20,162.98` vs. `\$21,614.00` at `L=3`; `\$21,941.18` vs. `\$23,945.22` at `L=7`; `\$24,864.32` vs. `\$28,031.34` at `L=14`).
 
-![Inventory Simulation Results](figures/06_inventory_simulation_results.png)
+![Inventory Simulation Results](figures/v2_1500/06_inventory_simulation_results.png)
 
 ---
 
@@ -201,11 +203,11 @@ pip install -r requirements.txt
 # Run unit tests
 python -m unittest discover -s tests -v
 
-# Quick 150-series 3-fold test (~1.5 min)
-python main.py --n-series 150 --results-dir results/quick_150 --figures-dir figures/quick_150
+# Quick 150-series 3-fold test (~7 min full train, or ~40s with --from-saved-forecasts)
+python main.py --n-series 150 --results-dir results/v2_150 --figures-dir figures/v2_150
 
-# Full 1,500-series 3-fold experiment (~6 min)
-python main.py --n-series 1500 --results-dir results --figures-dir figures
+# Full 1,500-series 3-fold experiment
+python main.py --n-series 1500 --results-dir results/v2_1500 --figures-dir figures/v2_1500
 ```
 
 ---

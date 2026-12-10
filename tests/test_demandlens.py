@@ -515,6 +515,47 @@ class TestDemandLens(unittest.TestCase):
         high_w = pi_df[pi_df["demand_level"] == "High"]["pi_width"].iloc[0]
         self.assertGreater(high_w, low_w)
 
+    def test_periodic_review_rs_vs_rop_and_pipeline_inventory_position(self) -> None:
+        # Verify (R, S) periodic-review behavior:
+        # - Day 0: on_hand = ceil(rop) = 6, order_up_to = 10 -> orders 4 (arrives day 5).
+        # - Day 1: demand = 5 drops on_hand to 1 (below rop=6), but t=1 is NOT a review day (R=3),
+        #   so NO order is placed on day 1.
+        # - Day 3 (review day): on_hand=1, in_transit=4 -> inv_position=5 < 10 -> orders 5 (not 9!).
+        inv_df = pd.DataFrame(
+            [
+                {
+                    "id": "S_RS",
+                    "cat_id": "FOODS",
+                    "demand_pattern": "Smooth",
+                    "demand_level": "Medium",
+                    "reorder_point": 6.0,
+                    "order_up_to_level": 10.0,
+                }
+            ]
+        )
+        val_df = pd.DataFrame(
+            {
+                "fold": [3] * 6,
+                "id": ["S_RS"] * 6,
+                "d_num": [1, 2, 3, 4, 5, 6],
+                "sales": [0.0, 5.0, 0.0, 0.0, 0.0, 0.0],
+            }
+        )
+        cfg = InventoryConfig(
+            lead_time_days=5,
+            review_period_days=3,
+            holding_cost_per_unit_day=0.1,
+            stockout_penalty_per_unit=1.0,
+            fixed_order_cost=2.0,
+        )
+        sim_ps, _ = simulate_periodic_review_inventory(val_df, inv_df, target_fold=3, config=cfg)
+        row = sim_ps.iloc[0]
+        # Total orders: day 0 ordered 4, day 3 ordered 5 -> n_orders=2, total_replenishment_qty=9
+        self.assertEqual(row["n_orders"], 2)
+        self.assertAlmostEqual(row["total_replenishment_qty"], 9.0, places=5)
+        self.assertAlmostEqual(row["total_ordering_cost"], 4.0, places=5)
+        self.assertAlmostEqual(row["total_stockout_cost"], 0.0, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()
